@@ -4,6 +4,7 @@
 # Credit copied, adapted and translated reuse accurately; independent inspiration credit requested.
 # Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -109,6 +110,35 @@ class Shot:
             for x in range(self.width // 12, self.width * 2 // 3, 2)
             for y in range(max(0, top), min(self.height, bottom), 2)
         )
+
+    def check_bold_iris(self):
+        # Sample the card fill to find the third fixture row without using
+        # absolute screen coordinates or depending on its text to locate it.
+        card_x = self.width // 15
+        tops = [next(rows) for fill, rows in groupby(
+            range(self.height), lambda y: near(self.pixel(card_x, y), CARD)
+        ) if fill]
+        if len(tops) < 3:
+            raise RuntimeError("bold iris check: third Inbox card is missing")
+        top = tops[2]
+        pitch = top - tops[1]
+        columns = [
+            sum(near(self.pixel(x, y), INK) for y in range(top, top + pitch // 5))
+            for x in range(card_x, self.width // 4)
+        ]
+        glyphs = [
+            list(run) for ink, run in groupby(enumerate(columns), lambda c: c[1] > 0) if ink
+        ]
+        if len(glyphs) != 4:
+            raise RuntimeError(f"bold iris check: expected four glyphs, found {len(glyphs)}")
+        first, _, second, _ = glyphs
+        ink = min(sum(n for _, n in glyph) for glyph in (first, second))
+        stem = min(sum(n >= pitch // 24 for _, n in glyph) for glyph in (first, second))
+        stride = second[0][0] - first[0][0]
+        evidence = f"i ink={ink}, stem={stem}px, i-to-i distance={stride}px, card pitch={pitch}px"
+        if ink < pitch * pitch // 1600 or stem < pitch // 80 or stride >= pitch // 8:
+            raise RuntimeError(f"bold proportional iris check failed: {evidence}")
+        print(f"android: verified bold proportional iris ({evidence})")
 
     def inbox(self):
         card_samples = sum(
@@ -254,16 +284,17 @@ def android():
             def answer_visible():
                 shot(answered)
                 frame = Shot(answered)
-                return near(frame.pixel(x, y), CARD) and (
-                    frame.ink_samples(ANSWERED, y - 24, y + 32) > 8
-                )
+                if near(frame.pixel(x, y), CARD) and frame.ink_samples(ANSWERED, y - 24, y + 32) > 8:
+                    return frame
+                return None
 
             until("Android tap removed the first answer button", answer_visible, seconds=15, process=emulator)
             adb("shell", "input", "keyevent", "KEYCODE_HOME")
             until("Android surface suspension", lambda: messages(SUSPEND), process=emulator)
             adb("shell", "am", "start", "-W", "-n", component)
             until("Android surface recreation", lambda: messages(READY, after=SUSPEND), process=emulator)
-            until("Android answer retained through resume", answer_visible, seconds=15, process=emulator)
+            frame = until("Android answer retained through resume", answer_visible, seconds=15, process=emulator)
+            frame.check_bold_iris()
             print(f"android: tap changed the first row, and the change survived surface recreation ({answered})")
         finally:
             stop(emulator)

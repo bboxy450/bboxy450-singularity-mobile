@@ -165,12 +165,14 @@ dependencies = [
  "bboxy450-canvas",
  "bboxy450-ui-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "bboxy450-ui-core"
 version = "0.2.0"
 dependencies = [
+ "serde",
  "serde_json",
  "toml",
 ]
