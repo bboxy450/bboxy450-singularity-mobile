@@ -5,21 +5,48 @@
 // Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
 use crate::inbox::{Frame, Inbox};
+use crate::link::{Link, Pair};
 use bbt_render::{
     chrome::{ChromeRenderer, ChromeTarget, icons::Assets},
     device::DeviceContext,
 };
 use bbt_ui_model::layout::Rect;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::CurrentSurfaceTexture;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::{ElementState, Ime, Touch, TouchPhase, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
     window::{Window, WindowId},
 };
+
+/// Wakes the event loop from the link thread and from the URL handler.
+static PROXY: OnceLock<EventLoopProxy<()>> = OnceLock::new();
+/// A `bboxy://pair?...` link the system opened the app with, not yet applied.
+static PAIR_URL: Mutex<Option<String>> = Mutex::new(None);
+
+fn wake() {
+    if let Some(proxy) = PROXY.get() {
+        let _ = proxy.send_event(());
+    }
+}
+
+/// Called by the scene delegate in apps/ios/main.m when iOS opens a `bboxy://` link.
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn bboxy450_ios_open_url(url: *const std::ffi::c_char) {
+    if url.is_null() {
+        return;
+    }
+    // SAFETY: the delegate passes a NUL-terminated UTF-8 string that outlives this call.
+    let url = unsafe { std::ffi::CStr::from_ptr(url) }
+        .to_string_lossy()
+        .into_owned();
+    *PAIR_URL.lock().unwrap() = Some(url);
+    wake();
+}
 
 #[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
@@ -57,11 +84,13 @@ fn report(message: &str) {
 }
 
 fn run(event_loop: EventLoop<()>) {
+    let _ = PROXY.set(event_loop.create_proxy());
     let mut app = App {
         window: None,
         display: None,
         inbox: Inbox::fixture(),
         gesture: None,
+        link: None,
     };
     event_loop.run_app(&mut app).expect("mobile event loop");
 }
@@ -255,9 +284,43 @@ struct App {
     display: Option<Display>,
     inbox: Inbox,
     gesture: Option<Gesture>,
+    link: Option<Link>,
 }
 
 impl App {
+    /// Apply a pairing link, start the saved link, and move messages both ways.
+    fn pump(&mut self) {
+        if let Some(url) = PAIR_URL.lock().unwrap().take() {
+            match Pair::from_url(&url) {
+                Some(pair) => {
+                    if let Err(error) = pair.save() {
+                        report(&format!("BBOXY_PAIR_ERROR {error}"));
+                    }
+                    report(&format!("BBOXY_PAIRED {}", pair.host));
+                    self.link = Some(Link::start(pair, wake));
+                }
+                None => report("BBOXY_PAIR_ERROR not a bboxy pairing link"),
+            }
+        }
+        if self.link.is_none()
+            && let Some(pair) = Pair::load()
+        {
+            self.link = Some(Link::start(pair, wake));
+        }
+        let Some(link) = &self.link else { return };
+        let mut changed = false;
+        while let Ok(message) = link.rx.try_recv() {
+            self.inbox.receive(message);
+            changed = true;
+        }
+        for message in self.inbox.outbox.drain(..) {
+            link.send(message);
+        }
+        if changed && let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     fn open_display(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>) {
         match pollster::block_on(Display::new(window.clone())) {
             Ok(display) => {
@@ -305,6 +368,7 @@ impl App {
                 if let Some(action) = frame.hit(point) {
                     self.inbox.act(action);
                     window.set_ime_allowed(self.inbox.editing());
+                    self.pump();
                 }
             }
             _ => {}
@@ -317,6 +381,10 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+        self.pump();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             match event_loop.create_window(Window::default_attributes().with_title("Inbox")) {
@@ -329,6 +397,7 @@ impl ApplicationHandler for App {
             }
         }
         let window = self.window.as_ref().unwrap().clone();
+        self.pump();
         if self.display.is_none() {
             self.open_display(event_loop, window);
         } else {
@@ -361,7 +430,10 @@ impl ApplicationHandler for App {
             {
                 match event.logical_key {
                     Key::Named(NamedKey::Backspace) => self.inbox.backspace(),
-                    Key::Named(NamedKey::Enter) => self.inbox.submit(),
+                    Key::Named(NamedKey::Enter) => {
+                        self.inbox.submit();
+                        self.pump();
+                    }
                     _ => {
                         if let Some(text) = event.text {
                             self.inbox.type_text(&text);

@@ -33,6 +33,17 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
     <string>UIStatusBarStyleLightContent</string>
     <key>UIViewControllerBasedStatusBarAppearance</key>
     <false/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.bboxy450.term.mobile.pair</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>bboxy</string></array>
+        </dict>
+    </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>bboxy connects to your Mac over Tailscale to show your seats and send them messages.</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

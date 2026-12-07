@@ -7,9 +7,10 @@
 [[crate]]
 name = "bboxy450-term-mobile"
 models = ["InboxLifecycle", "BrokenSurfaceRetention"]
-source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs"]
+source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs", "crates/bboxy450-term-mobile/src/link.rs"]
 implementation_only = [
   "UI kit layout and GPU output, actual platform lifecycle callbacks, touch coordinate conversion and IME",
   "JSON Schema interpretation and answer value parsing",
   "GPU timeouts, lost surfaces, initialization failure and OS process termination",
+  "Mac link (link.rs): connect, page, steer and re-page on change against a scripted door over a real socket (talks_to_a_scripted_door); reconnect every 3 s is unmodelled; first-answer-wins and answer retries are the Mac inbox's model, not the phone's",
 ]

@@ -1,8 +1,15 @@
 # bboxy450-term-mobile
 
-An iOS Simulator and Android emulator app for answering seat questions. The
-current Inbox uses an in-process `Questions` fixture and keeps answers for the
-life of the app process. It draws the same Rust UI kit as
+A phone app for the bboxy450-term on your Mac. It shows which seats are working,
+waiting or failed. It answers their questions, and it steers a seat with a message,
+which can be dictated with the iOS keyboard. Most work stays on the Mac.
+
+The app dials the Mac's phone door over Tailscale (bboxy450-term
+`crates/bbt-mux/src/phone_door.rs`, port 47450). To pair it, create
+`~/Library/Application Support/bboxy450-term/run/phone/token` (64 hex
+characters, mode 0600), restart bboxy450-term, and open the link written to
+`run/phone/pair-url` on the phone, for example by scanning it as a QR code with
+the Camera. Until it is paired, the app shows demo questions labelled as a demo. It draws the same Rust UI kit as
 [bboxy450-term](https://github.com/bboxy450/bboxy450-term), pinned under
 `vendor/bboxy450-term`.
 

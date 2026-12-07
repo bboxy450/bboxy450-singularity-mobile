@@ -13,6 +13,14 @@
 #import <UIKit/UIKit.h>
 
 extern void bboxy450_ios_main(void);
+extern void bboxy450_ios_open_url(const char *url);
+
+// A bboxy://pair?... link (the Mac's pairing QR code, read by the Camera) pairs the app.
+static void open_urls(NSSet<UIOpenURLContext *> *contexts) {
+    for (UIOpenURLContext *context in contexts) {
+        bboxy450_ios_open_url(context.URL.absoluteString.UTF8String);
+    }
+}
 
 @interface BboxySceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
@@ -33,10 +41,14 @@ static void adopt(id object) {
       options:(UISceneConnectionOptions *)options {
     if (![scene isKindOfClass:[UIWindowScene class]]) return;
     connected = (UIWindowScene *)scene;
+    open_urls(options.URLContexts);
     // winit creates and shows its window on UIApplicationDidBecomeActiveNotification,
     // after the scene connects; showing it posts this notification with the window.
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification
         object:nil queue:nil usingBlock:^(NSNotification *note) { adopt(note.object); }];
+}
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+    open_urls(contexts);
 }
 - (void)sceneDidDisconnect:(UIScene *)scene {
     if (scene == connected) connected = nil;

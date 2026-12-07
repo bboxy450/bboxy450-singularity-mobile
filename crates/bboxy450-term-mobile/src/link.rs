@@ -1,0 +1,391 @@
+// Copyright 2026 Boxy (bboxy450) and contributors.
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+// Project: bboxy450-term-mobile — https://github.com/bboxy450/bboxy450-term-mobile
+// Credit copied, adapted and translated reuse accurately; independent inspiration credit requested.
+// Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
+
+//! The phone's one connection: the Mac's phone door over Tailscale.
+//!
+//! Wire: newline-delimited JSON, documented beside the Mac side in bboxy450-term
+//! `crates/bbt-mux/src/phone_door.rs`. One thread owns the socket. It pages
+//! questions and seats, forwards answers and steering messages, and reconnects
+//! every three seconds while the Mac is unreachable.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::Duration;
+
+/// A Mac this phone may dial, from its `bboxy://pair?...` link.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Pair {
+    pub(crate) host: String,
+    pub(crate) token: String,
+    pub(crate) name: String,
+}
+
+// The host tests exercise parsing only; the app stores the pair on the phone.
+#[cfg_attr(test, allow(dead_code))]
+impl Pair {
+    /// `bboxy://pair?host=100.x.y.z:47450&token=<64 hex>&name=<mac>`
+    pub(crate) fn from_url(url: &str) -> Option<Self> {
+        let query = url.strip_prefix("bboxy://pair?")?;
+        let mut pair = Pair {
+            host: String::new(),
+            token: String::new(),
+            name: "Mac".into(),
+        };
+        for part in query.split('&') {
+            let (key, value) = part.split_once('=')?;
+            match key {
+                "host" => pair.host = value.into(),
+                "token" => pair.token = value.into(),
+                "name" => pair.name = value.replace("%20", " "),
+                _ => {}
+            }
+        }
+        let token_ok = pair.token.len() == 64 && pair.token.bytes().all(|b| b.is_ascii_hexdigit());
+        (token_ok && pair.host.contains(':')).then_some(pair)
+    }
+
+    fn path() -> Option<PathBuf> {
+        if cfg!(target_os = "ios") {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents/pair.json"))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn load() -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::path()?).ok()?).ok()
+    }
+
+    pub(crate) fn save(&self) -> std::io::Result<()> {
+        let path = Self::path().ok_or_else(|| std::io::Error::other("no app storage"))?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_vec(self)?)
+    }
+}
+
+pub(crate) enum Outgoing {
+    Answer {
+        seat: String,
+        generation: u64,
+        item: String,
+        op_id: String,
+        reply: Value,
+    },
+    Steer {
+        seat: String,
+        text: String,
+    },
+}
+
+pub(crate) enum Incoming {
+    Status(String),
+    Questions(Vec<Value>),
+    Seats(Vec<Value>),
+    Steered {
+        seat: String,
+        error: Option<String>,
+    },
+    Answered {
+        op_id: String,
+        error: Option<String>,
+    },
+}
+
+pub(crate) struct Link {
+    tx: Sender<Outgoing>,
+    pub(crate) rx: Receiver<Incoming>,
+}
+
+impl Link {
+    /// Start dialing `pair`; `wake` is called after every incoming message.
+    pub(crate) fn start(pair: Pair, wake: impl Fn() + Send + 'static) -> Self {
+        let (tx, outgoing) = channel();
+        let (incoming, rx) = channel();
+        std::thread::Builder::new()
+            .name("bboxy-link".into())
+            .spawn(move || run(pair, outgoing, incoming, wake))
+            .expect("link thread");
+        Self { tx, rx }
+    }
+
+    pub(crate) fn send(&self, message: Outgoing) {
+        let _ = self.tx.send(message);
+    }
+}
+
+fn run(pair: Pair, outgoing: Receiver<Outgoing>, incoming: Sender<Incoming>, wake: impl Fn()) {
+    let say = |message: Incoming| {
+        let alive = incoming.send(message).is_ok();
+        wake();
+        alive
+    };
+    loop {
+        if !say(Incoming::Status(format!("Connecting to {}…", pair.name))) {
+            return;
+        }
+        match session(&pair, &outgoing, &say) {
+            Ok(()) => return, // the app dropped the link
+            Err(error) => {
+                if !say(Incoming::Status(format!(
+                    "{} unreachable · {error}",
+                    pair.name
+                ))) {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+fn session(
+    pair: &Pair,
+    outgoing: &Receiver<Outgoing>,
+    say: &dyn Fn(Incoming) -> bool,
+) -> Result<(), String> {
+    let addr = pair
+        .host
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("no address")?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true).ok();
+    let device = if cfg!(target_os = "ios") {
+        "iPhone"
+    } else {
+        "Android"
+    };
+    let mut write = |stream: &mut TcpStream, value: Value| -> Result<(), String> {
+        let mut line = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        stream.write_all(&line).map_err(|e| e.to_string())
+    };
+    write(
+        &mut stream,
+        json!({"hello":{"token":pair.token,"device":device}}),
+    )?;
+    write(&mut stream, json!({"questions":{}}))?;
+    write(&mut stream, json!({"seats":{}}))?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = Vec::new();
+    loop {
+        loop {
+            match outgoing.try_recv() {
+                Ok(Outgoing::Answer {
+                    seat,
+                    generation,
+                    item,
+                    op_id,
+                    reply,
+                }) => write(
+                    &mut stream,
+                    json!({"answer":{"seat":seat,"generation":generation,"item":item,"op_id":op_id,"reply":reply}}),
+                )?,
+                Ok(Outgoing::Steer { seat, text }) => {
+                    write(&mut stream, json!({"steer":{"seat":seat,"text":text}}))?
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        // A timeout keeps the bytes read so far in `line`; the next call continues it.
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return Err("closed".into()),
+            Ok(_) if line.ends_with(b"\n") => {
+                let value: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
+                line.clear();
+                if !dispatch(value, pair, &mut stream, &mut write, say)? {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if line.len() > 1 << 20 {
+            return Err("reply too long".into());
+        }
+    }
+}
+
+type Writer<'a> = dyn FnMut(&mut TcpStream, Value) -> Result<(), String> + 'a;
+
+fn dispatch(
+    value: Value,
+    pair: &Pair,
+    stream: &mut TcpStream,
+    write: &mut Writer,
+    say: &dyn Fn(Incoming) -> bool,
+) -> Result<bool, String> {
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let alive = if let Some(error) = value.get("error") {
+        return Err(text(error).unwrap_or_else(|| error.to_string()));
+    } else if value.get("hello").is_some() {
+        say(Incoming::Status(format!("Connected to {}", pair.name)))
+    } else if let Some(items) = value.get("questions").and_then(Value::as_array) {
+        say(Incoming::Questions(items.clone()))
+    } else if let Some(rows) = value.get("seats").and_then(Value::as_array) {
+        say(Incoming::Seats(rows.clone()))
+    } else if value.get("changed").is_some() {
+        write(stream, json!({"questions":{}}))?;
+        true
+    } else if let Some(steer) = value.get("steer") {
+        say(Incoming::Steered {
+            seat: steer.get("seat").and_then(text).unwrap_or_default(),
+            error: steer.get("error").and_then(text),
+        })
+    } else if let Some(answer) = value.get("answer") {
+        let error = answer.get("error").and_then(text).or_else(|| {
+            let result = answer.get("result")?;
+            match result.get("status").and_then(Value::as_str) {
+                Some("applied") => None,
+                Some("already_answered") => Some("already answered".into()),
+                Some(other) => Some(other.replace('_', " ")),
+                None => None,
+            }
+        });
+        say(Incoming::Answered {
+            op_id: answer.get("op_id").and_then(text).unwrap_or_default(),
+            error,
+        })
+    } else {
+        true
+    };
+    Ok(alive)
+}
+
+/// A ULID-shaped operation ID: 48 bits of milliseconds and 80 random bits, Crockford base32.
+pub(crate) fn op_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(ms);
+    let high = hasher.finish() as u128;
+    hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+    let low = hasher.finish() as u128;
+    let random = ((high << 64) | low) & ((1u128 << 80) - 1);
+    let mut value = (ms & ((1u128 << 48) - 1)) << 80 | random;
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut out = [0u8; 26];
+    for slot in out.iter_mut().rev() {
+        *slot = ALPHABET[(value & 31) as usize];
+        value >>= 5;
+    }
+    String::from_utf8(out.to_vec()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pairing_links_and_refuses_bad_ones() {
+        let token = "ab".repeat(32);
+        let pair = Pair::from_url(&format!(
+            "bboxy://pair?host=100.1.2.3:47450&token={token}&name=mini"
+        ))
+        .unwrap();
+        assert_eq!(
+            pair,
+            Pair {
+                host: "100.1.2.3:47450".into(),
+                token: token.clone(),
+                name: "mini".into()
+            }
+        );
+        assert!(Pair::from_url(&format!("bboxy://pair?host=100.1.2.3&token={token}")).is_none());
+        assert!(Pair::from_url("bboxy://pair?host=100.1.2.3:1&token=short").is_none());
+        assert!(Pair::from_url(&format!("https://pair?host=a:1&token={token}")).is_none());
+    }
+
+    #[test]
+    fn op_ids_are_ulid_shaped_and_distinct() {
+        let (a, b) = (op_id(), op_id());
+        assert_eq!(a.len(), 26);
+        assert!(
+            a.bytes()
+                .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+        );
+        assert!(
+            a.as_bytes()[0] <= b'7',
+            "a ULID's first character is at most 7"
+        );
+        assert_ne!(a, b);
+    }
+
+    /// A real socket: a scripted Mac door answers hello, pages, a steer and a change.
+    #[test]
+    fn talks_to_a_scripted_door() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let token = "cd".repeat(32);
+        let door = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            let mut next = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let hello = next();
+            assert_eq!(hello["hello"]["token"], "cd".repeat(32));
+            assert!(next().get("questions").is_some());
+            assert!(next().get("seats").is_some());
+            for reply in [
+                json!({"hello":{"host":"mini"}}),
+                json!({"questions":[{"item":"q"}]}),
+                json!({"seats":[{"id":"s","name":"atlas"}]}),
+            ] {
+                writeln!(out, "{reply}").unwrap();
+            }
+            let steer = next();
+            assert_eq!(steer["steer"]["text"], "summarise");
+            writeln!(out, "{}", json!({"steer":{"seat":"s","message":"m"}})).unwrap();
+            writeln!(out, "{}", json!({"changed":{}})).unwrap();
+            assert!(next().get("questions").is_some(), "a change pages again");
+        });
+        let link = Link::start(
+            Pair {
+                host,
+                token,
+                name: "mini".into(),
+            },
+            || {},
+        );
+        let mut seen = Vec::new();
+        while seen.len() < 4 {
+            match link.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Incoming::Status(s) if s.starts_with("Connected") => seen.push("connected"),
+                Incoming::Questions(q) if q.len() == 1 => seen.push("questions"),
+                Incoming::Seats(s) => {
+                    assert_eq!(s[0]["name"], "atlas");
+                    seen.push("seats");
+                    link.send(Outgoing::Steer {
+                        seat: "s".into(),
+                        text: "summarise".into(),
+                    });
+                }
+                Incoming::Steered { seat, error: None } if seat == "s" => seen.push("steered"),
+                _ => {}
+            }
+        }
+        door.join().unwrap();
+        assert_eq!(seen, ["connected", "questions", "seats", "steered"]);
+    }
+}
