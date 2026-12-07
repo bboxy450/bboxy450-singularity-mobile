@@ -51,7 +51,9 @@ make testflight    # clean-tree archive, then one upload to App Store Connect
 3. **`make testflight`** archives the tree, then exports it with
    `destination = upload`, `signingStyle = automatic` and
    `-allowProvisioningUpdates`. If the App ID or the App Store profile is
-   missing, Xcode creates it. Upload each build number only once. To upload
+   missing, Xcode creates it. The output is saved to `target/ios/upload.log`, and an
+   upload succeeded only if that log contains `EXPORT SUCCEEDED` and `exit=0`.
+   Upload each build number only once. To upload
    again, land a new commit, which gives a new build number.
 4. App Store Connect processes the build in about 5 to 30 minutes. Internal
    testers in the app's TestFlight group get each build when processing

@@ -166,9 +166,21 @@ def export(destination):
     path = OUT / "export"
     if path.exists():
         shutil.rmtree(path)
-    sh("xcodebuild", "-exportArchive", "-archivePath", ARCHIVE, "-exportOptionsPlist", options,
-       "-exportPath", path, "-allowProvisioningUpdates", *key_args())
-    print(f"{destination}: done; see {path}")
+    log = OUT / f"{destination}.log"
+    args = ["xcodebuild", "-exportArchive", "-archivePath", ARCHIVE, "-exportOptionsPlist", options,
+            "-exportPath", path, "-allowProvisioningUpdates", *key_args()]
+    print("+", " ".join(str(a) for a in args), flush=True)
+    with log.open("w") as writer:
+        proc = subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            writer.write(line)
+        status = proc.wait()
+        writer.write(f"exit={status}\n")
+    if status:
+        sys.exit(f"{destination} failed (exit {status}); see {log}")
+    print(f"{destination}: done; see {log}")
 
 
 def main():
