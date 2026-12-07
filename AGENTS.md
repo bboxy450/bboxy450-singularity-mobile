@@ -10,6 +10,7 @@ Rules specific to this repository:
 - The UI kit, the protocol and the client core belong in `bboxy450-term`.
   Change them there and move the pin with `make bump-term`; never patch them
   under `vendor/`.
-- Simulators and emulators only. No device signing, Apple or Google account,
-  or store upload until a release brief authorizes it (round 4 §4).
+- iOS ships to TestFlight only through `make testflight` (`docs/testflight.md`;
+  operator, 2026-12-07). Android stays emulator-only: no Google account or store
+  upload until a release brief authorizes it (round 4 §4).
 - Smoke tests capture the simulator or emulator, never the operator's desktop.

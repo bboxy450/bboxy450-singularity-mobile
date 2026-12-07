@@ -16,7 +16,7 @@ export CARGO_TARGET_DIR := $(CURDIR)/target
 export CARGO_BUILD_JOBS ?= 2
 export REV
 
-.PHONY: help test test-formal test-licenses ios-sim ios-smoke android-tools android-apk android-smoke bump-term
+.PHONY: help test test-formal test-licenses ios-sim ios-smoke ios-archive ios-ipa testflight android-tools android-apk android-smoke bump-term
 help:
 	@printf '%s\n' \
 	  'make test                      Run fixture tests and render the Inbox on the host' \
@@ -24,6 +24,9 @@ help:
 	  'make test-licenses             Verify license and attribution notices' \
 	  'make ios-sim                   Build the unsigned iOS Simulator bundle' \
 	  'make ios-smoke                 Boot, launch and capture the iOS Simulator' \
+	  'make ios-archive [BUILD=n]     Build the device app into target/ios/*.xcarchive' \
+	  'make ios-ipa                   Sign the archive into an App Store IPA (no upload)' \
+	  'make testflight                Archive and upload once to TestFlight (docs/testflight.md)' \
 	  'make android-tools             Provision the Android SDK, NDK, emulator and JDK' \
 	  'make android-apk               Build the NativeActivity debug APK' \
 	  'make android-smoke             Boot, launch and capture the headless Android emulator' \
@@ -47,7 +50,7 @@ ios-sim:
 	mkdir -p "$(IOS_BUNDLE)"
 	cp apps/ios/Info.plist LICENSE ATTRIBUTION.md "$(IOS_BUNDLE)/"
 	xcrun --sdk iphonesimulator clang -Wl,-S -target arm64-apple-ios17.0-simulator \
-	  -isysroot "$$(xcrun --sdk iphonesimulator --show-sdk-path)" apps/ios/main.c \
+	  -isysroot "$$(xcrun --sdk iphonesimulator --show-sdk-path)" -fobjc-arc apps/ios/main.m \
 	  target/$(IOS_TARGET)/debug/libbboxy450_term_mobile.a \
 	  -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
 	  -framework CoreGraphics -framework CoreText -framework CoreFoundation \
@@ -56,6 +59,15 @@ ios-sim:
 
 ios-smoke: ios-sim
 	python3 scripts/smoke.py ios
+
+ios-archive:
+	python3 scripts/ios-release.py archive
+
+ios-ipa:
+	python3 scripts/ios-release.py ipa
+
+testflight: ios-archive
+	python3 scripts/ios-release.py upload
 
 android-apk:
 	ANDROID_NDK_HOME="$(ANDROID_HOME)/ndk/$(ANDROID_NDK_VERSION)" \
@@ -90,8 +102,8 @@ test-licenses:
 	cmp LICENSE vendor/bboxy450-term/LICENSE
 	test -s vendor/bboxy450-term/crates/bbt-render/tests/fonts/OFL.txt
 	@for source in Makefile Cargo.toml rust-toolchain.toml crates/*/Cargo.toml \
-	  crates/*/src/*.rs crates/*/examples/*.rs apps/ios/main.c apps/ios/Info.plist \
-	  apps/android/AndroidManifest.xml scripts/*.py scripts/*.sh verification/coverage.toml; do \
+	  crates/*/src/*.rs crates/*/examples/*.rs apps/ios/main.m apps/ios/Info.plist \
+	  apps/android/AndroidManifest.xml scripts/*.py docs/*.md scripts/*.sh verification/coverage.toml; do \
 	    grep -Fq 'https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md' "$$source" \
 	      || { echo "Missing attribution notice: $$source" >&2; exit 1; }; \
 	done

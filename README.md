@@ -39,15 +39,21 @@ This gate also runs under `make test`.
 
 Builds the Rust static library for `aarch64-apple-ios-sim` and links it with
 Clang into `apps/ios/bboxy450-term-mobile.app`. The bundle uses an Info.plist
-and a C entry point. It needs no Xcode project or Apple account. The smoke test
-uses the newest installed runtime before iOS 27, whose scene lifecycle is
-required by UIKit and is unavailable in winit 0.30.
+and an Objective-C entry point, `apps/ios/main.m`, whose scene delegate gives winit's
+window to the UIScene that iOS 27 requires. It needs no Xcode project or Apple account.
+The smoke test uses the newest installed runtime.
 
 ## `make ios-smoke`
 
 Creates or boots the dedicated `bboxy450-smoke` simulator, installs the app,
 waits for its first-frame marker, and checks the captured Inbox pixels in
 `target/smoke/ios.png`. The launch log is `target/smoke/ios.log`.
+
+## `make testflight`
+
+Builds the device app into an `.xcarchive` from a clean tree and uploads it once
+to TestFlight. `make ios-ipa` exports a signed IPA without uploading it. The
+procedure, credentials and upload record are in [docs/testflight.md](docs/testflight.md).
 
 ## `make android-tools`
 

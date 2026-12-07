@@ -175,11 +175,10 @@ def ios():
     candidates = [
         r for r in runtimes
         if r["isAvailable"] and r["identifier"].rsplit(".", 1)[-1].startswith("iOS-")
-        # winit 0.30 uses UIApplicationDelegate. iOS 27 traps without scene adoption.
-        and 17 <= int(r["version"].split(".")[0]) < 27
+        and 17 <= int(r["version"].split(".")[0])
     ]
     if not candidates:
-        raise RuntimeError("winit 0.30 requires an iOS Simulator runtime from 17 through 26")
+        raise RuntimeError("the iOS smoke needs an iOS Simulator runtime 17 or newer")
     runtime = max(candidates, key=lambda r: tuple(int(n) for n in r["version"].split(".")))
     devices = json.loads(output(*IOS, "list", "-j", "devices", "available"))["devices"]
     matches = [d for d in devices.get(runtime["identifier"], []) if d["name"] == NAME]
