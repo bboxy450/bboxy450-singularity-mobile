@@ -77,6 +77,11 @@ The export uses the first of these that is available:
 
 ## One-time setup in App Store Connect
 
+Done on 2026-12-07: app `bboxy`, Apple ID 6844218018, internal group `bboxy`.
+Creating an app opens an Agreement Update dialog whenever Apple has a new
+Developer Program License Agreement. Only the Account Holder can accept it, on
+the Wild Honey on the Porch, LLC team at https://developer.apple.com/account.
+
 An upload needs an App Store Connect app record for the bundle ID. The API
 cannot create one, so someone signed in creates it once in the website under
 Apps → + → New App, with these values: platform iOS, name `bboxy`, primary
@@ -102,3 +107,4 @@ commit and the TestFlight state you saw.
 
 | Date | Version (build) | Commit | State |
 | --- | --- | --- | --- |
+| 2026-12-07 | 0.1.0 (6) | 6f77aab | Uploaded (`EXPORT SUCCEEDED`, exit 0); Processing in TestFlight. App `bboxy`, Apple ID 6844218018, internal group `bboxy` (gonzih@gmail.com, automatic distribution) |
