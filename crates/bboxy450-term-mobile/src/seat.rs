@@ -30,6 +30,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// About two phone pages of transcript.
+const CATCH_UP_ITEMS: u32 = 20;
+
 pub(crate) enum Input {
     /// The bridge has events, or an animation frame is due.
     Wake,
@@ -140,6 +143,8 @@ fn run(
     let mut bridge = Bridge::new(Arc::new(Signal(Mutex::new(own.clone()))));
     let mut view = HarnessView::default();
     view.anim = Clock::live(false);
+    // Catch-up: a reopened seat shows its last two pages of items, not the whole log.
+    bboxy450_harness::gateway::unix::UnixClient::set_catch_up(CATCH_UP_ITEMS);
     bridge.connect(relay.socket.clone(), None);
     view.invalidate();
     let started = Instant::now();
