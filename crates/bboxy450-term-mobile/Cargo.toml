@@ -22,6 +22,7 @@ bbt-ui.workspace = true
 bbt-render.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+libc = "0.2"
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 # The seat screen is bboxy450-harness's own GUI frontend.

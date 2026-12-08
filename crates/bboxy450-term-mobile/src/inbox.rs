@@ -13,6 +13,7 @@ use bbt_ui::{
 };
 use bbt_ui_model::{
     Activity, WaitKind,
+    usage::{UsageMetric, UsageStrip, UsageWindow},
     draw::{Color, DrawCtx, DrawList, Prim, TextStyle, TypeScale},
     layout::{Axis, Box_, Child, Rect, Size, TextMeasure, TextStyle as MeasureStyle, solve_box},
 };
@@ -133,85 +134,96 @@ impl Seat {
     }
 }
 
-/// One line of the usage block: a label, its figures, and whether it needs attention.
-struct UsageLine {
-    name: String,
-    figures: String,
-    hot: bool,
-}
-
-/// "3d 4h", "5h", "12m": how long until a limit window resets.
-fn until(seconds: i64) -> String {
-    let s = seconds.max(0);
-    match (s / 86_400, s % 86_400 / 3_600, s % 3_600 / 60) {
-        (0, 0, m) => format!("{m}m"),
-        (0, h, _) => format!("{h}h"),
-        (d, 0, _) => format!("{d}d"),
-        (d, h, _) => format!("{d}d {h}h"),
+/// "Resets Fri 8:00 AM", or "Resets at 11:40 AM" on the same local day.
+// Copied from bboxy450-term (https://github.com/bboxy450/bboxy450-term),
+// crates/bboxy450-usage/src/lib.rs `reset_label`: that crate carries account
+// credentials and HTTP, which the phone must not link.
+fn reset_label(resets_at: i64, now: i64) -> String {
+    fn local(t: i64) -> libc::tm {
+        // SAFETY: localtime_r writes only into the zeroed tm we own.
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&(t as libc::time_t), &mut tm);
+            tm
+        }
+    }
+    let (at, today) = (local(resets_at), local(now));
+    let hour = match at.tm_hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let clock = format!("{hour}:{:02} {}", at.tm_min, if at.tm_hour < 12 { "AM" } else { "PM" });
+    if (at.tm_year, at.tm_yday) == (today.tm_year, today.tm_yday) {
+        format!("Resets at {clock}")
+    } else {
+        let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.tm_wday.rem_euclid(7) as usize];
+        format!("Resets {day} {clock}")
     }
 }
 
-/// The Mac's usage sample as lines: every tool that reports a limit window (its worst
-/// window first, as the Mac orders them), then the machine's own load.
-fn usage_lines(usage: &Value, now: i64) -> Vec<UsageLine> {
-    let mut lines = Vec::new();
-    let number = |v: &Value| v.as_f64().map(|n| n.round() as i64);
+/// The Mac's usage sample in the desktop's own shape: the machine's meters, then
+/// every account that reports a reading with its limit windows, worst first as the
+/// Mac orders them. The desktop's popover draws it.
+fn usage_strip(usage: &Value, now: i64) -> UsageStrip {
+    let percent = |v: &Value| v.as_f64().map(|n| n.round().clamp(0., 255.) as u8);
+    let projected = |v: &Value| v.as_f64().map(|n| n.round().clamp(0., 65_535.) as u16);
+    let mut strip = UsageStrip::default();
+    if let Some(machine) = usage.get("machine") {
+        for (key, label) in [("cpu", "CPU"), ("memory", "MEM"), ("disk", "DISK")] {
+            if let Some(p) = percent(&machine[key]) {
+                strip.machine.push(UsageMetric {
+                    label: label.into(),
+                    percent: Some(p),
+                    projected: None,
+                    windows: Vec::new(),
+                    stale: false,
+                    reason: None,
+                });
+            }
+        }
+    }
     if let Some(providers) = usage.get("providers").and_then(Value::as_object) {
         for (name, provider) in providers {
-            let Some(window) = provider
-                .get("windows")
-                .and_then(Value::as_array)
-                .and_then(|w| w.first())
-            else {
+            let Some(used) = percent(&provider["used"]) else {
                 continue;
             };
-            let Some(used) = number(&window["used"]) else {
-                continue;
-            };
-            let projected = number(&window["projected"]);
-            let mut figures = format!("{used}%");
-            if let Some(projected) = projected.filter(|p| *p > used) {
-                figures.push_str(&format!(" → {projected}%"));
-            }
-            if let Some(at) = window["resets_at"].as_i64() {
-                figures.push_str(&format!(" · {}", until(at - now)));
-            }
-            if provider["stale"].as_bool() == Some(true) {
-                figures.push_str(" · stale");
-            }
-            lines.push(UsageLine {
-                name: name.clone(),
-                figures,
-                hot: used >= 90 || projected.is_some_and(|p| p > 100),
+            let windows = provider["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|w| {
+                    Some(UsageWindow {
+                        label: w["label"].as_str()?.to_owned(),
+                        percent: percent(&w["used"])?,
+                        projected: projected(&w["projected"]),
+                        resets: w["resets_at"].as_i64().map(|at| reset_label(at, now)),
+                    })
+                })
+                .collect();
+            strip.providers.push(UsageMetric {
+                label: name.clone(),
+                percent: Some(used),
+                projected: projected(&provider["projected"]),
+                windows,
+                stale: provider["stale"].as_bool() == Some(true),
+                reason: provider["reason"].as_str().map(str::to_owned),
             });
         }
     }
-    if let Some(machine) = usage.get("machine") {
-        let part = |key: &'static str| number(&machine[key]).map(|n| (key, n));
-        let parts: Vec<_> = ["cpu", "memory", "disk"]
-            .into_iter()
-            .filter_map(part)
-            .collect();
-        if !parts.is_empty() {
-            lines.push(UsageLine {
-                name: "mac".into(),
-                figures: parts
-                    .iter()
-                    .map(|(key, n)| format!("{} {n}%", if *key == "memory" { "mem" } else { key }))
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-                hot: parts.iter().any(|(_, n)| *n >= 90),
-            });
-        }
-    }
-    lines
+    // The desktop's order.
+    strip.providers.sort_by(|a, b| a.label.cmp(&b.label));
+    strip
 }
+
+/// Padding around the usage breakdown inside its card.
+const USAGE_PAD: [f32; 2] = [14., 12.];
 
 /// A card is the usage block, a question, a swarm drawn as the desktop draws it, or
 /// the row that starts a new swarm.
 enum Card<'a> {
-    /// AI tool limits and machine load, one line each.
-    Usage(Vec<UsageLine>),
+    /// Machine load and AI account limits: the desktop's usage breakdown, laid out
+    /// at the origin for the card's inner width.
+    Usage(c::Layout),
     Question(&'a Question),
     /// The desktop's swarm card, laid out at the origin for the list's width.
     Swarm {
@@ -227,7 +239,7 @@ enum Card<'a> {
 impl Card<'_> {
     fn height(&self) -> f32 {
         match self {
-            Card::Usage(lines) => 16. + 20. * lines.len() as f32,
+            Card::Usage(layout) => layout.rect.h + 2. * USAGE_PAD[1],
             Card::Swarm { layout, .. } | Card::NewSwarm(layout) => layout.rect.h,
             Card::Question(_) => ROW,
         }
@@ -688,8 +700,14 @@ impl Inbox {
         let usage = self
             .usage
             .as_ref()
-            .map(|usage| usage_lines(usage, self.now))
-            .filter(|lines| !lines.is_empty())
+            .map(|usage| usage_strip(usage, self.now))
+            .filter(|strip| !strip.machine.is_empty() || !strip.providers.is_empty())
+            .and_then(|strip| {
+                let inner = (self.width.get() - 2. * USAGE_PAD[0]).max(0.);
+                ui::modules::title_bar::usage_card(&strip, inner)
+                    .layout(Rect::new(0., 0., inner, 0.), ctx, &Metrics)
+                    .ok()
+            })
             .map(Card::Usage);
         usage
             .into_iter()
@@ -1305,27 +1323,8 @@ impl Inbox {
             let question = match card {
                 Card::Question(question) => question,
                 Card::Swarm { .. } | Card::NewSwarm(_) => continue,
-                Card::Usage(lines) => {
-                    let warn = Color::hex(if self.dark { "#ff8a80" } else { "#c0392b" });
-                    for (row, line) in lines.iter().enumerate() {
-                        let y = top + 8. + 20. * row as f32;
-                        label(
-                            &mut draw,
-                            Rect::new(inner.x, y, 96., 18.),
-                            &line.name,
-                            13.,
-                            650,
-                            ctx.muted(),
-                        );
-                        label(
-                            &mut draw,
-                            Rect::new(inner.x + 96., y, (inner.w - 96.).max(0.), 18.),
-                            &line.figures,
-                            13.,
-                            650,
-                            if line.hot { warn } else { ctx.fg() },
-                        );
-                    }
+                Card::Usage(layout) => {
+                    paint_at(&layout, ui_ctx, [x + USAGE_PAD[0], top + USAGE_PAD[1]], &mut draw);
                     continue;
                 }
             };
@@ -2098,22 +2097,20 @@ mod tests {
             },
             "sampled_at": 1_000_000
         });
-        let lines = usage_lines(&usage, 1_000_000);
-        let shown: Vec<_> = lines
+        let strip = usage_strip(&usage, 1_000_000);
+        let machine: Vec<_> = strip.machine.iter().map(|m| (m.label.as_str(), m.percent)).collect();
+        assert_eq!(machine, [("CPU", Some(32)), ("MEM", Some(60)), ("DISK", Some(93))]);
+        let accounts: Vec<_> = strip
+            .providers
             .iter()
-            .map(|l| (l.name.as_str(), l.figures.as_str(), l.hot))
+            .map(|p| (p.label.as_str(), p.percent, p.windows.len(), p.pace_hot()))
             .collect();
         assert_eq!(
-            shown,
-            [
-                ("claude", "77% → 159% · 3d 2h", true),
-                ("codex", "19% · 10m · stale", false),
-                ("mac", "cpu 32% · mem 60% · disk 93%", true),
-            ],
-            "a tool with no limit window is left out; the worst window speaks for a tool"
+            accounts,
+            [("claude", Some(77), 2, true), ("codex", Some(19), 1, false)],
+            "an account with no reading is left out; every window of the others is kept"
         );
-        assert_eq!(until(5 * 3_600 + 59), "5h");
-        assert_eq!(until(-4), "0m");
+        assert!(strip.providers[0].windows[0].resets.as_deref().is_some_and(|r| r.starts_with("Resets ")));
 
         let mut inbox = Inbox::unpaired();
         inbox.now = 1_000_000;
@@ -2126,10 +2123,9 @@ mod tests {
         inbox.receive(Incoming::Usage(usage));
         let text_owned = inbox.layout(SCREEN, SAFE, 1.);
         let text = labels(&text_owned);
-        assert!(
-            text.contains(&"claude") && text.contains(&"77% → 159% · 3d 2h"),
-            "{text:?}"
-        );
-        assert!(text.contains(&"cpu 32% · mem 60% · disk 93%"));
+        for want in ["CPU", "93%", "Claude", "Weekly (Fable)", "77% Used", "At this pace, limit before reset", "Codex"] {
+            assert!(text.contains(&want), "{want}: {text:?}");
+        }
+        assert!(!text.iter().any(|t| t.contains("Click to refresh")), "nothing to click on the phone");
     }
 }
