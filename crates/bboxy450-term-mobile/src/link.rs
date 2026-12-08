@@ -93,6 +93,15 @@ pub(crate) enum Outgoing {
     },
     /// A swarm-control request (`spawn`, `role`, `close`, `archive`) carrying its `op_id`.
     Control(Value),
+    /// Watch this swarm's Tasks and Chat.
+    Board {
+        swarm: String,
+    },
+    /// A message to every open seat of a swarm; answered as a steer.
+    Say {
+        swarm: String,
+        text: String,
+    },
 }
 
 pub(crate) enum Incoming {
@@ -118,6 +127,8 @@ pub(crate) enum Incoming {
         op_id: String,
         error: Option<String>,
     },
+    /// The watched swarm's tasks and recent chat (`{swarm,tasks,messages,notes}`).
+    Board(Value),
 }
 
 pub(crate) struct Link {
@@ -221,6 +232,12 @@ fn session(
                     write(&mut stream, json!({"steer":{"seat":seat,"text":text}}))?
                 }
                 Ok(Outgoing::Control(request)) => write(&mut stream, request)?,
+                Ok(Outgoing::Board { swarm }) => {
+                    write(&mut stream, json!({"board":{"swarm":swarm}}))?
+                }
+                Ok(Outgoing::Say { swarm, text }) => {
+                    write(&mut stream, json!({"say":{"swarm":swarm,"text":text}}))?
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -275,6 +292,8 @@ fn dispatch(
         say(Incoming::Seats(rows.clone()))
     } else if let Some(usage) = value.get("usage") {
         say(Incoming::Usage(usage.clone()))
+    } else if let Some(board) = value.get("board") {
+        say(Incoming::Board(board.clone()))
     } else if let Some(catalog) = value.get("catalog") {
         say(Incoming::Catalog(catalog.clone()))
     } else if let Some(done) = value.get("done") {

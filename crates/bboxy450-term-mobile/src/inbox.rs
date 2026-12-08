@@ -8,7 +8,12 @@ use bbt_render::chrome::text;
 use bbt_ui::{
     self as ui, Density, Theme,
     components as c,
-    modules::{seat_row::SeatRow, swarm_card::SwarmCard},
+    modules::{
+        accordion::Accordion,
+        seat_row::{SeatRow, named as name_node},
+        stream_dock::{Author, Entry, Message, StreamDock, WorkItem},
+        swarm_card::SwarmCard,
+    },
 };
 use bbt_ui_model::{
     Activity, WaitKind,
@@ -129,19 +134,26 @@ impl Seat {
     }
 }
 
+fn local(t: i64) -> libc::tm {
+    // SAFETY: localtime_r writes only into the zeroed tm we own.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&(t as libc::time_t), &mut tm);
+        tm
+    }
+}
+
+/// A message's local `HH:MM`, as the desktop's Chat shows it.
+fn clock(ms: u64) -> String {
+    let at = local((ms / 1000) as i64);
+    format!("{:02}:{:02}", at.tm_hour, at.tm_min)
+}
+
 /// "Resets Fri 8:00 AM", or "Resets at 11:40 AM" on the same local day.
 // Copied from bboxy450-term (https://github.com/bboxy450/bboxy450-term),
 // crates/bboxy450-usage/src/lib.rs `reset_label`: that crate carries account
 // credentials and HTTP, which the phone must not link.
 fn reset_label(resets_at: i64, now: i64) -> String {
-    fn local(t: i64) -> libc::tm {
-        // SAFETY: localtime_r writes only into the zeroed tm we own.
-        unsafe {
-            let mut tm: libc::tm = std::mem::zeroed();
-            libc::localtime_r(&(t as libc::time_t), &mut tm);
-            tm
-        }
-    }
     let (at, today) = (local(resets_at), local(now));
     let hour = match at.tm_hour % 12 {
         0 => 12,
@@ -220,6 +232,35 @@ struct Swarm {
     cwd: Option<String>,
 }
 
+/// The active swarm's tasks and recent chat, as the Mac's `board` sends them.
+#[derive(Deserialize, Default)]
+struct Board {
+    swarm: String,
+    #[serde(default)]
+    tasks: Vec<Value>,
+    #[serde(default)]
+    messages: Vec<Value>,
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
+/// Where the message being written goes.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum Compose {
+    Seat(String),
+    /// Every open seat of the swarm.
+    Swarm(String),
+}
+
+impl Compose {
+    fn key(&self) -> String {
+        match self {
+            Compose::Seat(id) => format!("seat:{id}"),
+            Compose::Swarm(id) => format!("swarm:{id}"),
+        }
+    }
+}
+
 /// Another paired Mac, as the list shows it under the open one.
 pub(crate) struct Peer {
     pub(crate) name: String,
@@ -251,12 +292,17 @@ enum Card<'a> {
     },
     /// The desktop's dashed "new swarm" row.
     NewSwarm(c::Layout),
+    /// The desktop's Tasks (`chat` false) or Chat panel for the active swarm.
+    Panel { chat: bool, layout: c::Layout },
 }
 
 impl Card<'_> {
     fn height(&self) -> f32 {
         match self {
-            Card::Machine { layout, .. } | Card::Swarm { layout, .. } | Card::NewSwarm(layout) => {
+            Card::Machine { layout, .. }
+            | Card::Swarm { layout, .. }
+            | Card::NewSwarm(layout)
+            | Card::Panel { layout, .. } => {
                 layout.rect.h
             }
             Card::Question(_) => ROW,
@@ -438,8 +484,13 @@ pub(crate) struct Inbox {
     demo: bool,
     /// What the link must send; the app drains it after every action.
     pub(crate) outbox: Vec<Outgoing>,
-    /// The seat a message is being written to.
-    compose: Option<String>,
+    /// Where the message being written goes.
+    compose: Option<Compose>,
+    /// The swarm a tap on its name made active; Tasks and Chat show it.
+    active: Option<String>,
+    board: Option<Board>,
+    /// Tasks and Chat open or folded, in that order.
+    panels: [bool; 2],
     /// The list's width at the last layout; swarm cards are laid out for it.
     width: std::cell::Cell<f32>,
     /// Answers sent but not yet acknowledged, by operation ID → item.
@@ -479,6 +530,12 @@ pub(crate) enum Action {
     Pick(usize),
     /// Close the open sheet.
     Dismiss,
+    /// A tap on a swarm's name: Tasks and Chat show it.
+    Activate(String),
+    /// Fold or open Tasks (0) or Chat (1).
+    Panel(usize),
+    /// Write a message to every seat of this swarm.
+    Write(String),
 }
 
 /// One step of a control sheet: what is being decided, and for what.
@@ -674,6 +731,9 @@ impl Inbox {
             demo: true,
             outbox: Vec::new(),
             compose: None,
+            active: None,
+            board: None,
+            panels: [true, true],
             width: std::cell::Cell::new(350.),
             pending: HashMap::new(),
             answers: HashMap::new(),
@@ -822,8 +882,8 @@ impl Inbox {
                 name: name.to_owned(),
                 color: Color::hex(SWARM).0,
                 extra,
-                // A swarm with nobody in it recedes, as an unfocused one does on the desktop.
-                unfocused: rows.is_empty(),
+                // Only the active swarm stands forward, as the desktop's focused one does.
+                unfocused: self.active.as_deref() != Some(swarm),
                 seats: rows,
                 expanded: true,
                 closed: false,
@@ -877,12 +937,204 @@ impl Inbox {
                 layout,
             })
         });
+        let panels = [false, true]
+            .into_iter()
+            .filter_map(move |chat| Some(Card::Panel { chat, layout: self.panel(chat)? }));
         machine
             .into_iter()
             .chain(self.questions.items.iter().map(Card::Question))
             .chain(cards)
             .chain(creator)
+            .chain(panels)
             .chain(peers)
+    }
+
+    /// The active swarm's name, as its card shows it.
+    fn active_name(&self) -> Option<String> {
+        let id = self.active.as_deref()?;
+        let listed = self.swarms.iter().flatten().find(|s| s.id == id);
+        let folder = listed
+            .and_then(|s| s.cwd.as_deref())
+            .and_then(|cwd| std::path::Path::new(cwd).file_name()?.to_str());
+        [
+            listed.and_then(|s| s.name.as_deref()),
+            self.seats.iter().find(|s| s.swarm == id).map(|s| s.swarm_name.as_str()),
+            folder,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| Some("Swarm".into()))
+    }
+
+    /// Keep an active swarm while there is one: the first with seats, else the first.
+    /// A new choice asks the Mac for its board.
+    fn keep_active(&mut self) {
+        let mut ids: Vec<(&str, bool)> = self
+            .swarms
+            .iter()
+            .flatten()
+            .map(|s| (s.id.as_str(), self.seats.iter().any(|seat| seat.swarm == s.id)))
+            .collect();
+        for seat in &self.seats {
+            if !ids.iter().any(|(id, _)| *id == seat.swarm) {
+                ids.push((&seat.swarm, true));
+            }
+        }
+        if self.active.as_deref().is_some_and(|a| ids.iter().any(|(id, _)| *id == a)) {
+            return;
+        }
+        let next = ids
+            .iter()
+            .find(|(_, seated)| *seated)
+            .or(ids.first())
+            .map(|(id, _)| (*id).to_owned());
+        if next != self.active {
+            self.active = next;
+            self.watch();
+        }
+    }
+
+    fn watch(&mut self) {
+        if let (Some(swarm), false) = (&self.active, self.demo) {
+            self.outbox.push(Outgoing::Board { swarm: swarm.clone() });
+        }
+    }
+
+    /// The desktop's Tasks or Chat panel for the active swarm, laid out at the list's width.
+    fn panel(&self, chat: bool) -> Option<c::Layout> {
+        let name = self.active_name()?;
+        let ctx = self.ui_ctx();
+        let width = self.width.get();
+        let open = self.panels[usize::from(chat)];
+        let board = self
+            .board
+            .as_ref()
+            .filter(|b| Some(&b.swarm) == self.active.as_ref());
+        let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        let entries: Vec<Entry> = match (board, chat) {
+            (None, _) => Vec::new(),
+            (Some(board), false) => board
+                .tasks
+                .iter()
+                .map(|task| Entry::Task {
+                    data: WorkItem {
+                        id: text(task, "id"),
+                        path: text(task, "path"),
+                        title: text(task, "title"),
+                        state: text(task, "status"),
+                        assignee: text(task, "assignee"),
+                        kind: "task".into(),
+                        ..Default::default()
+                    },
+                    delegate: false,
+                })
+                .collect(),
+            (Some(board), true) => board
+                .messages
+                .iter()
+                .map(|row| {
+                    let operator = row.get("operator").and_then(Value::as_bool).unwrap_or(false);
+                    let from = text(row, "from");
+                    let ts = row.get("ts_ms").and_then(Value::as_u64);
+                    Entry::Message {
+                        data: Box::new(Message {
+                            message_ids: vec![text(row, "id")],
+                            author: Some(Author {
+                                kind: if operator { "operator" } else { "seat" }.into(),
+                                id: String::new(),
+                                name: from.clone(),
+                            }),
+                            from,
+                            role: if operator { "operator".into() } else { text(row, "role") },
+                            text: text(row, "text"),
+                            ts,
+                            time: ts.map(clock).unwrap_or_default(),
+                            kind: Some("text".into()),
+                            ..Default::default()
+                        }),
+                        show_channel: None,
+                    }
+                })
+                .collect(),
+        };
+        let count = entries.len().to_string();
+        let body = open.then(|| {
+            let mut items: Vec<c::Item> = Vec::new();
+            if entries.is_empty() {
+                let note = match board {
+                    None => "Loading…".to_owned(),
+                    Some(board) if !board.notes.is_empty() => board.notes.join(" · "),
+                    Some(_) if chat => "No messages yet".into(),
+                    Some(_) => "No tasks".into(),
+                };
+                let mut row = c::Box::new(
+                    ui::Style::new(ui::Preset::Row),
+                    vec![ui::modules::question_form::text(note).into()],
+                );
+                row.direction = Axis::Row;
+                row.align = c::Alignment::Center;
+                items.push(c::Element::Box(row).into());
+            } else {
+                let dock = StreamDock {
+                    dock: false,
+                    framed: false,
+                    entries,
+                };
+                items.push(dock.content(ctx, &Metrics).into());
+            }
+            if chat {
+                let mut row = c::Box::new(
+                    ui::Style::new(ui::Preset::NewSwarm),
+                    vec![
+                        c::Element::Spacer.into(),
+                        ui::modules::question_form::text(format!("Message {name}")).into(),
+                        c::Element::Spacer.into(),
+                    ],
+                );
+                row.direction = Axis::Row;
+                row.align = c::Alignment::Center;
+                items.push(name_node("write", c::Element::Box(row)).into());
+            }
+            // Adapted from bboxy450-term `swarm_card::plain` (crate-private there):
+            // a card with no fill, border or fixed height, so the rows set it.
+            let mut style = ui::Style::new(ui::Preset::Card);
+            style.overrides.padding = Some([ui::Length::Px(0.); 4]);
+            style.overrides.material = Some(ui::Material::Flat);
+            style.overrides.fill = Some(ui::Paint::solid(ui::Color::Transparent));
+            style.overrides.border = Some(ui::Border {
+                width: ui::Length::Px(0.),
+                paint: ui::Paint::solid(ui::Color::Transparent),
+                outside: false,
+            });
+            let mut column = c::Box::new(style, items);
+            column.direction = Axis::Column;
+            column.align = c::Alignment::Stretch;
+            column.gap = ui::Length::Px(8.);
+            c::Element::Box(column)
+        });
+        let body_w = Accordion::body_size(ctx, [width, 0.], open)[0];
+        let body_h = match &body {
+            Some(body) => body.layout(Rect::new(0., 0., body_w, 0.), ctx, &Metrics).ok()?.rect.h,
+            None => 0.,
+        };
+        let (key, title, color) = if chat {
+            ("chat", "Chat", bbt_ui_model::TOKENS.color.section.chat)
+        } else {
+            ("tasks", "Tasks", bbt_ui_model::TOKENS.color.section.tasks)
+        };
+        Accordion {
+            key,
+            title,
+            color: Color::hex(color).0,
+            count: &count,
+            note: Some(&name),
+            open,
+        }
+        .element(ctx, [width, Accordion::chrome_height(ctx, open) + body_h], body)
+        .layout(Rect::new(0., 0., width, 0.), ctx, &Metrics)
+        .ok()
     }
 
     /// The first harness seat with this name, for the launch hook that opens one.
@@ -1130,14 +1382,27 @@ impl Inbox {
     fn key(&self, index: usize) -> Option<String> {
         Some(match self.card(index)? {
             Card::Question(q) => q.item.clone(),
-            Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) => return None,
+            Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) | Card::Panel { .. } => {
+                return None;
+            }
         })
     }
 
     /// Apply one message from the Mac.
     pub(crate) fn receive(&mut self, message: Incoming) {
         match message {
-            Incoming::Status(status) => self.status = status,
+            Incoming::Status(status) => {
+                // A new connection forgets what the Mac was watching; ask again.
+                if status.starts_with("Connected") {
+                    self.watch();
+                }
+                self.status = status;
+            }
+            Incoming::Board(board) => {
+                if let Ok(board) = serde_json::from_value::<Board>(board) {
+                    self.board = Some(board);
+                }
+            }
             Incoming::Questions(items) => {
                 self.leave_demo();
                 self.questions.items = items
@@ -1158,8 +1423,10 @@ impl Inbox {
                     .into_iter()
                     .filter_map(|v| serde_json::from_value(v).ok())
                     .collect();
+                self.keep_active();
             }
             Incoming::Swarms(rows) => {
+                // The seats follow in the same message; the active swarm is chosen then.
                 self.swarms = Some(
                     rows.into_iter()
                         .filter_map(|v| serde_json::from_value(v).ok())
@@ -1209,7 +1476,7 @@ impl Inbox {
     /// The draft being typed into: a message to a seat, or a question's answer.
     fn draft_key(&self) -> Option<String> {
         match &self.compose {
-            Some(seat) => Some(format!("seat:{seat}")),
+            Some(to) => Some(to.key()),
             None => self.focus.and_then(|index| self.key(index)),
         }
     }
@@ -1250,19 +1517,40 @@ impl Inbox {
                 return;
             }
             Action::Send => {
-                let Some(seat) = self.compose.take() else {
+                let Some(to) = self.compose.take() else {
                     return;
                 };
                 let text = self
                     .drafts
-                    .remove(&format!("seat:{seat}"))
+                    .remove(&to.key())
                     .unwrap_or_default()
                     .trim()
                     .to_owned();
                 if !text.is_empty() {
                     self.notice = Some(("Sending…".into(), false));
-                    self.outbox.push(Outgoing::Steer { seat, text });
+                    self.outbox.push(match to {
+                        Compose::Seat(seat) => Outgoing::Steer { seat, text },
+                        Compose::Swarm(swarm) => Outgoing::Say { swarm, text },
+                    });
                 }
+                return;
+            }
+            Action::Activate(swarm) => {
+                if self.active.as_ref() != Some(swarm) {
+                    self.active = Some(swarm.clone());
+                    self.watch();
+                }
+                return;
+            }
+            Action::Panel(which) => {
+                if let Some(open) = self.panels.get_mut(*which) {
+                    *open = !*open;
+                }
+                return;
+            }
+            Action::Write(swarm) => {
+                self.focus = None;
+                self.compose = Some(Compose::Swarm(swarm.clone()));
                 return;
             }
             Action::Machine(peer) => {
@@ -1288,7 +1576,7 @@ impl Inbox {
                 };
                 match choice.pick {
                     Pick::Step(next) => self.sheet = Some(next),
-                    Pick::Compose(seat) => self.compose = Some(seat),
+                    Pick::Compose(seat) => self.compose = Some(Compose::Seat(seat)),
                     Pick::Forget(peer) => self.forget = Some(peer),
                     Pick::Send(label, mut request) => {
                         let op_id = op_id();
@@ -1315,7 +1603,10 @@ impl Inbox {
         let draft = self.drafts.get(&key).cloned().unwrap_or_default();
         let question = match self.card(index) {
             Some(Card::Question(question)) => question,
-            Some(Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_)) | None => return,
+            Some(
+                Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) | Card::Panel { .. },
+            )
+            | None => return,
         };
         if self.answers.contains_key(&question.item) {
             return;
@@ -1328,7 +1619,10 @@ impl Inbox {
             | Action::Machine(_)
             | Action::Menu(_)
             | Action::Pick(_)
-            | Action::Dismiss => return,
+            | Action::Dismiss
+            | Action::Activate(_)
+            | Action::Panel(_)
+            | Action::Write(_) => return,
             Action::Submit(_) => match question.form() {
                 Form::Text => json!(draft),
                 Form::Number => match serde_json::from_str::<serde_json::Number>(&draft) {
@@ -1399,15 +1693,15 @@ impl Inbox {
         let mut holds = Vec::new();
         let mut above = Vec::new();
         // A message to a seat is written at the top, clear of the keyboard.
-        if let Some(seat) = &self.compose {
+        if let Some(to) = &self.compose {
             let bar = Rect::new(x, y, width, CONTROL);
             let send = Rect::new(bar.right() - 68., bar.y, 68., bar.h);
             let input = Rect::new(bar.x, bar.y, (bar.w - 76.).max(0.), bar.h);
-            let draft = self
-                .drafts
-                .get(&format!("seat:{seat}"))
-                .filter(|draft| !draft.is_empty());
-            let name = self.seat(seat).map_or("seat", |s| s.name.as_str());
+            let draft = self.drafts.get(&to.key()).filter(|draft| !draft.is_empty());
+            let name = match to {
+                Compose::Seat(seat) => self.seat(seat).map_or("seat", |s| s.name.as_str()).to_owned(),
+                Compose::Swarm(_) => self.active_name().unwrap_or_else(|| "swarm".into()),
+            };
             let field = draft.cloned().unwrap_or_else(|| format!("Message {name}"));
             for (bounds, title, fill) in [
                 (input, field.as_str(), palette.focus),
@@ -1510,20 +1804,45 @@ impl Inbox {
                         ));
                     }
                 }
-                if self.catalog.is_some() {
-                    for (key, r) in &nodes {
-                        let action = match key.as_str() {
-                            "head" => Action::Menu(Step::Swarm {
-                                swarm: (*id).to_owned(),
-                                name: (*name).to_owned(),
-                            }),
-                            "body/newseat" => Action::Menu(Step::Harness {
+                // A tap on the name makes the swarm active; holding it opens its menu.
+                for (key, r) in &nodes {
+                    match key.as_str() {
+                        "head" => {
+                            controls.push((placed(*r), Action::Activate((*id).to_owned())));
+                            if self.catalog.is_some() {
+                                holds.push((
+                                    placed(*r),
+                                    Action::Menu(Step::Swarm {
+                                        swarm: (*id).to_owned(),
+                                        name: (*name).to_owned(),
+                                    }),
+                                ));
+                            }
+                        }
+                        "body/newseat" if self.catalog.is_some() => controls.push((
+                            placed(*r),
+                            Action::Menu(Step::Harness {
                                 swarm: Some((*id).to_owned()),
                                 cwd: None,
                             }),
-                            _ => continue,
-                        };
-                        controls.push((placed(*r), action));
+                        )),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if let Card::Panel { chat, layout } = &card {
+                paint_at(layout, ui_ctx, [x, top], &mut draw);
+                let mut nodes = Vec::new();
+                named(layout, &mut nodes);
+                for (key, r) in &nodes {
+                    let placed = Rect::new(x, top + r.y, width, r.h);
+                    if key.ends_with("/head") {
+                        controls.push((placed, Action::Panel(usize::from(*chat))));
+                    } else if key == "write"
+                        && let Some(swarm) = &self.active
+                    {
+                        controls.push((placed, Action::Write(swarm.clone())));
                     }
                 }
                 continue;
@@ -1532,7 +1851,9 @@ impl Inbox {
             let inner = Rect::new(x + 14., top + 10., (width - 28.).max(0.), height - 20.);
             let question = match card {
                 Card::Question(question) => question,
-                Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) => continue,
+                Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) | Card::Panel { .. } => {
+                    continue;
+                }
             };
             label(&mut draw, inner, question.who(), 19., 700, ctx.fg());
             let meta = [question.role.as_str(), question.node.as_str()]
@@ -2157,11 +2478,13 @@ mod tests {
             Some(Action::Menu(Step::Seat { seat })) if seat == "A1"
         ));
         assert!(matches!(frame.hit(row), Some(Action::Seat(id)) if id == "A1"));
-        // The card's head is the swarm's menu, its last row a new seat, and the
-        // dashed row under the cards a new swarm.
-        let head = centre(&frame, |a| matches!(a, Action::Menu(Step::Swarm { .. })));
+        // A tap on the card's head makes the swarm active and holding it is its
+        // menu; its last row is a new seat, and the dashed row under the cards a
+        // new swarm.
+        let head = centre(&frame, |a| matches!(a, Action::Activate(id) if id == "W1"));
+        assert!(matches!(frame.hit(head), Some(Action::Activate(id)) if id == "W1"));
         assert!(matches!(
-            frame.hit(head),
+            frame.hold(head),
             Some(Action::Menu(Step::Swarm { swarm, name })) if swarm == "W1" && name == "term"
         ));
         let seat = centre(&frame, |a| matches!(a, Action::Menu(Step::Harness { .. })));
@@ -2171,6 +2494,69 @@ mod tests {
         ));
         let swarm = centre(&frame, |a| matches!(a, Action::Menu(Step::Folder)));
         assert!(matches!(frame.hit(swarm), Some(Action::Menu(Step::Folder))));
+    }
+
+    #[test]
+    fn tasks_and_chat_follow_the_active_swarm_and_a_message_goes_to_it() {
+        let mut inbox = control_inbox();
+        let watched = |inbox: &mut Inbox| -> Vec<String> {
+            inbox
+                .outbox
+                .drain(..)
+                .filter_map(|m| match m {
+                    Outgoing::Board { swarm } => Some(swarm),
+                    _ => None,
+                })
+                .collect()
+        };
+        // The first swarm with seats is active from the start, and the Mac is asked.
+        assert_eq!(watched(&mut inbox), ["W1"]);
+        inbox.receive(Incoming::Board(json!({
+            "swarm": "W1",
+            "tasks": [{"id": "T1", "title": "Fix the header", "status": "open", "assignee": "Vesper"}],
+            "messages": [{"id": "M1", "from": "Vesper", "role": "oracle", "operator": false, "text": "landed it", "ts_ms": 0}],
+        })));
+        let frame = inbox.layout(SCREEN, Rect::new(0., 0., 390., 4000.));
+        frame.draw.validate().unwrap();
+        let texts: String = frame
+            .draw
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Text { text, .. } => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<&str>>()
+            .join("")
+            .to_lowercase();
+        for want in ["tasks", "chat", "fix the header", "landed it", "message term", "oracle"] {
+            assert!(texts.contains(want), "{want} missing from {texts}");
+        }
+        assert!(!texts.contains("unknown"), "every author has a role: {texts}");
+        // Folding Tasks hides its rows.
+        let fold = centre(&frame, |a| matches!(a, Action::Panel(0)));
+        inbox.act(frame.hit(fold).unwrap());
+        let frame = inbox.layout(SCREEN, Rect::new(0., 0., 390., 4000.));
+        assert!(!frame.draw.primitives.iter().any(
+            |p| matches!(p, Prim::Text { text, .. } if text.contains("Fix the header"))
+        ));
+        // A message written from Chat goes to the swarm.
+        let write = centre(&frame, |a| matches!(a, Action::Write(id) if id == "W1"));
+        inbox.act(frame.hit(write).unwrap());
+        inbox.type_text("status?");
+        inbox.submit();
+        assert!(inbox.outbox.iter().any(
+            |m| matches!(m, Outgoing::Say { swarm, text } if swarm == "W1" && text == "status?")
+        ));
+        // A tap on another swarm's name makes it active and asks for its board; the
+        // old board is not shown for it.
+        inbox.outbox.clear();
+        inbox.act(Action::Activate("W2".into()));
+        assert_eq!(watched(&mut inbox), ["W2"]);
+        let frame = inbox.layout(SCREEN, Rect::new(0., 0., 390., 4000.));
+        assert!(!frame.draw.primitives.iter().any(
+            |p| matches!(p, Prim::Text { text, .. } if text.contains("landed it"))
+        ));
     }
 
     #[test]
