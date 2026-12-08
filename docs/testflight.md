@@ -108,3 +108,4 @@ commit and the TestFlight state you saw.
 | Date | Version (build) | Commit | State |
 | --- | --- | --- | --- |
 | 2026-12-07 | 0.1.0 (6) | 6f77aab | Uploaded (`EXPORT SUCCEEDED`, exit 0); Processing in TestFlight. App `bboxy`, Apple ID 6844218018, internal group `bboxy` (gonzih@gmail.com, automatic distribution) |
+| 2026-12-08 | 0.1.0 (17) | b6fae05 | Uploaded (`EXPORT SUCCEEDED`, exit 0). Apple reported processing at 15:14 PST. |
