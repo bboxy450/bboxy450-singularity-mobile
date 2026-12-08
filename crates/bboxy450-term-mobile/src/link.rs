@@ -51,22 +51,31 @@ impl Pair {
         (token_ok && pair.host.contains(':')).then_some(pair)
     }
 
-    fn path() -> Option<PathBuf> {
+    /// Where the paired Macs are kept; `pair.json` held the one Mac of earlier builds.
+    fn path(file: &str) -> Option<PathBuf> {
         if cfg!(target_os = "ios") {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents/pair.json"))
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents").join(file))
         } else {
             None
         }
     }
 
-    pub(crate) fn load() -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(Self::path()?).ok()?).ok()
+    /// Every paired Mac, the one last open first.
+    pub(crate) fn load_all() -> Vec<Self> {
+        let read = |file: &str| std::fs::read(Self::path(file)?).ok();
+        if let Some(all) = read("pairs.json") {
+            return serde_json::from_slice(&all).unwrap_or_default();
+        }
+        read("pair.json")
+            .and_then(|one| serde_json::from_slice(&one).ok())
+            .into_iter()
+            .collect()
     }
 
-    pub(crate) fn save(&self) -> std::io::Result<()> {
-        let path = Self::path().ok_or_else(|| std::io::Error::other("no app storage"))?;
+    pub(crate) fn save_all(pairs: &[Self]) -> std::io::Result<()> {
+        let path = Self::path("pairs.json").ok_or_else(|| std::io::Error::other("no app storage"))?;
         std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec(self)?)
+        std::fs::write(path, serde_json::to_vec(pairs)?)
     }
 }
 
@@ -90,6 +99,8 @@ pub(crate) enum Incoming {
     Status(String),
     Questions(Vec<Value>),
     Seats(Vec<Value>),
+    /// Every live swarm on the Mac (`{id,name,cwd}`), with or without seats.
+    Swarms(Vec<Value>),
     /// The Mac's usage sample: AI tool limits and machine load.
     Usage(Value),
     /// A steering message was delivered, or refused with `error`.
@@ -257,6 +268,10 @@ fn dispatch(
     } else if let Some(items) = value.get("questions").and_then(Value::as_array) {
         say(Incoming::Questions(items.clone()))
     } else if let Some(rows) = value.get("seats").and_then(Value::as_array) {
+        // A Mac that knows its swarms sends them beside the seats.
+        if let Some(swarms) = value.get("swarms").and_then(Value::as_array) {
+            say(Incoming::Swarms(swarms.clone()));
+        }
         say(Incoming::Seats(rows.clone()))
     } else if let Some(usage) = value.get("usage") {
         say(Incoming::Usage(usage.clone()))

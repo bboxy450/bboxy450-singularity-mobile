@@ -7,7 +7,6 @@
 use bbt_render::chrome::text;
 use bbt_ui::{
     self as ui, Density, Theme,
-    atoms::{Atom, AtomCtx, Hairline},
     components as c,
     modules::{seat_row::SeatRow, swarm_card::SwarmCard},
 };
@@ -116,20 +115,16 @@ impl Seat {
         row
     }
 
-    /// What the seat is doing, and the colour it is drawn in.
-    pub(crate) fn status(&self, dark: bool) -> (&'static str, Color) {
+    /// The colour of what the seat is doing, for the dot in the seat screen's bar.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn tone(&self, dark: bool) -> Color {
         let tone =
             |on_dark: &str, on_light: &str| Color::hex(if dark { on_dark } else { on_light });
-        let wait = tone("#f2c66d", "#8a5a00");
         match self.activity.get("kind").and_then(Value::as_str) {
-            Some("active") => ("working", tone("#8fbaff", "#1f5fbf")),
-            Some("waiting") => match self.activity.get("waiting").and_then(Value::as_str) {
-                Some("question") => ("asks you", wait),
-                Some("permission") => ("needs approval", wait),
-                _ => ("needs sign-in", wait),
-            },
-            Some("errored") => ("failed", tone("#ff8a80", "#c0392b")),
-            _ => ("idle", tone("#7d8899", "#6b7482")),
+            Some("active") => tone("#8fbaff", "#1f5fbf"),
+            Some("waiting") => tone("#f2c66d", "#8a5a00"),
+            Some("errored") => tone("#ff8a80", "#c0392b"),
+            _ => tone("#7d8899", "#6b7482"),
         }
     }
 }
@@ -215,15 +210,37 @@ fn usage_strip(usage: &Value, now: i64) -> UsageStrip {
     strip
 }
 
-/// Padding around the usage breakdown inside its card.
-const USAGE_PAD: [f32; 2] = [14., 12.];
+/// A live swarm on the Mac: its name and the folder its seats start in.
+#[derive(Deserialize)]
+struct Swarm {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// Another paired Mac, as the list shows it under the open one.
+pub(crate) struct Peer {
+    pub(crate) name: String,
+    pub(crate) online: bool,
+    pub(crate) seats: usize,
+    pub(crate) usage: Option<Value>,
+}
+
+/// The band colour of a machine card: the desktop's Hosts section.
+const MACHINE: &str = bbt_ui_model::TOKENS.color.section.hosts;
 
 /// A card is the usage block, a question, a swarm drawn as the desktop draws it, or
 /// the row that starts a new swarm.
 enum Card<'a> {
-    /// Machine load and AI account limits: the desktop's usage breakdown, laid out
-    /// at the origin for the card's inner width.
-    Usage(c::Layout),
+    /// A paired Mac in the desktop's card: its name and seat count on the band and
+    /// its usage breakdown inside. `peer` is its place among the other Macs; `None`
+    /// is the open one, whose swarms follow.
+    Machine {
+        peer: Option<usize>,
+        layout: c::Layout,
+    },
     Question(&'a Question),
     /// The desktop's swarm card, laid out at the origin for the list's width.
     Swarm {
@@ -239,8 +256,9 @@ enum Card<'a> {
 impl Card<'_> {
     fn height(&self) -> f32 {
         match self {
-            Card::Usage(layout) => layout.rect.h + 2. * USAGE_PAD[1],
-            Card::Swarm { layout, .. } | Card::NewSwarm(layout) => layout.rect.h,
+            Card::Machine { layout, .. } | Card::Swarm { layout, .. } | Card::NewSwarm(layout) => {
+                layout.rect.h
+            }
             Card::Question(_) => ROW,
         }
     }
@@ -400,7 +418,18 @@ const FIXTURE: &str = r#"{
 pub(crate) struct Inbox {
     questions: Questions,
     seats: Vec<Seat>,
+    /// The Mac's live swarms; absent from a Mac that does not send them, and then
+    /// the seats name their swarms.
+    swarms: Option<Vec<Swarm>>,
     usage: Option<Value>,
+    /// This Mac's name; empty until one is paired.
+    pub(crate) machine: String,
+    /// The other paired Macs; the app sets them before layout.
+    pub(crate) peers: Vec<Peer>,
+    /// A peer the operator tapped; the app takes it and opens that Mac.
+    pub(crate) switch: Option<usize>,
+    /// A Mac to forget (`None` inside is this one); the app takes it.
+    pub(crate) forget: Option<Option<usize>>,
     /// Seconds since the epoch, for reset countdowns; the app sets it before layout.
     pub(crate) now: i64,
     /// The connection line under the title.
@@ -442,6 +471,8 @@ pub(crate) enum Action {
     Seat(String),
     /// Send the message being written to a seat.
     Send,
+    /// A tap on another Mac: open it.
+    Machine(usize),
     /// Open a sheet at this step.
     Menu(Step),
     /// Take a row of the open sheet.
@@ -453,6 +484,11 @@ pub(crate) enum Action {
 /// One step of a control sheet: what is being decided, and for what.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Step {
+    /// A paired Mac; `peer` is `None` for the open one.
+    Machine {
+        peer: Option<usize>,
+        name: String,
+    },
     Swarm {
         swarm: String,
         name: String,
@@ -490,6 +526,8 @@ enum Pick {
     Compose(String),
     /// Send this request; the label names it while it runs and if it is refused.
     Send(String, Value),
+    /// Forget a paired Mac.
+    Forget(Option<usize>),
 }
 
 /// One row of a sheet.
@@ -610,12 +648,27 @@ impl Inbox {
         }
     }
 
+    /// A paired Mac's list before its first message.
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    pub(crate) fn paired(machine: &str) -> Self {
+        Self {
+            machine: machine.to_owned(),
+            status: format!("Connecting to {machine}…"),
+            ..Self::unpaired()
+        }
+    }
+
     /// Sample questions for the layout and answer tests; the app never shows them.
     pub(crate) fn fixture() -> Self {
         Self {
             questions: serde_json::from_str(FIXTURE).expect("valid Questions fixture"),
             seats: Vec::new(),
+            swarms: None,
             usage: None,
+            machine: String::new(),
+            peers: Vec::new(),
+            switch: None,
+            forget: None,
             now: 0,
             status: "Demo".into(),
             demo: true,
@@ -640,37 +693,144 @@ impl Inbox {
         ui::Context::new(Palette::of(self.dark).theme, Density::Comfortable)
     }
 
-    /// Usage, questions, then each swarm (in the Mac's order) as the desktop's card.
+    /// Whether the link to this Mac is up.
+    pub(crate) fn online(&self) -> bool {
+        self.status.starts_with("Connected")
+    }
+
+    /// This Mac as another Mac's list shows it.
+    pub(crate) fn peer(&self) -> Peer {
+        Peer {
+            name: self.machine.clone(),
+            online: self.online(),
+            seats: self.seats.len(),
+            usage: self.usage.clone(),
+        }
+    }
+
+    /// A Mac in the desktop's card. The open Mac (`full`) carries the whole usage
+    /// breakdown; another shows its machine meters alone and is washed out while
+    /// its link is down.
+    fn machine_card(
+        &self,
+        name: &str,
+        online: bool,
+        seats: usize,
+        usage: Option<&Value>,
+        full: bool,
+    ) -> Option<c::Layout> {
+        let ctx = self.ui_ctx();
+        let bounds = Rect::new(0., 0., self.width.get(), 0.);
+        let mut strip = usage.map(|usage| usage_strip(usage, self.now)).unwrap_or_default();
+        if !full {
+            strip.providers.clear();
+        }
+        let shown = !strip.machine.is_empty() || !strip.providers.is_empty();
+        let build = |inner: f32| {
+            let pad = |h: f32| c::Item {
+                element: c::Element::Spacer,
+                extent: c::Extent::Fixed(h),
+            };
+            let body = c::Element::Stack(c::Stack {
+                direction: Axis::Column,
+                gap: ui::Length::Px(0.),
+                align: c::Alignment::Start,
+                children: vec![
+                    pad(8.),
+                    c::Item {
+                        element: ui::modules::title_bar::usage_card(&strip, inner),
+                        extent: c::Extent::Auto,
+                    },
+                    pad(10.),
+                ],
+            });
+            SwarmCard {
+                key: format!("machine/{name}"),
+                name: name.to_owned(),
+                color: Color::hex(MACHINE).0,
+                // The band counts this Mac's seats; the rows themselves are its swarms'.
+                seats: (0..seats)
+                    .map(|i| SeatRow::new(i.to_string(), String::new(), String::new()))
+                    .collect(),
+                expanded: true,
+                closed: false,
+                unfocused: !online,
+                tabs: Vec::new(),
+                body: shown,
+                new_seat: false,
+                new_seat_key: false,
+                extra: if shown { vec![body] } else { Vec::new() },
+                shadows: Vec::new(),
+            }
+            .element(ctx)
+            .layout(bounds, ctx, &Metrics)
+            .ok()
+        };
+        // The breakdown is drawn for a fixed width: lay the card out once to learn
+        // how far its body is inset, then again at the width that fills it.
+        let guess = (bounds.w - 40.).max(0.);
+        let first = build(guess)?;
+        let mut nodes = Vec::new();
+        named(&first, &mut nodes);
+        let inset = nodes
+            .iter()
+            .find(|(key, _)| key.ends_with("usage/breakdown"))
+            .map(|(_, r)| r.x);
+        match inset {
+            Some(inset) if (bounds.w - 2. * inset - guess).abs() > 0.5 => {
+                build((bounds.w - 2. * inset).max(0.))
+            }
+            _ => Some(first),
+        }
+    }
+
+    /// This Mac, its questions, each of its swarms (in the Mac's order) as the
+    /// desktop's card, the row that starts a swarm, then the other paired Macs.
     fn cards(&self) -> impl Iterator<Item = Card<'_>> {
         let ctx = self.ui_ctx();
         let bounds = Rect::new(0., 0., self.width.get(), 0.);
-        let mut swarms: Vec<&str> = Vec::new();
+        // (id, name, cwd): the Mac's own list when it sends one, and any swarm a
+        // seat names that the list does not hold yet.
+        let mut swarms: Vec<(&str, &str, Option<&str>)> = self
+            .swarms
+            .iter()
+            .flatten()
+            .map(|s| (s.id.as_str(), s.name.as_deref().unwrap_or(""), s.cwd.as_deref()))
+            .collect();
         for seat in &self.seats {
-            if !swarms.contains(&seat.swarm.as_str()) {
-                swarms.push(&seat.swarm);
+            if !swarms.iter().any(|(id, ..)| *id == seat.swarm) {
+                swarms.push((&seat.swarm, &seat.swarm_name, None));
             }
         }
         let can_create = self.catalog.is_some();
-        let cards = swarms.into_iter().filter_map(move |swarm| {
+        let cards = swarms.into_iter().filter_map(move |(swarm, name, cwd)| {
             let seats: Vec<&Seat> = self.seats.iter().filter(|s| s.swarm == swarm).collect();
-            let name = seats
-                .first()
-                .map(|s| s.swarm_name.as_str())
-                .filter(|name| !name.is_empty())
+            let folder = cwd.and_then(|cwd| std::path::Path::new(cwd).file_name()?.to_str());
+            let name = [name, seats.first().map_or("", |s| s.swarm_name.as_str())]
+                .into_iter()
+                .chain(folder)
+                .find(|name| !name.is_empty())
                 .unwrap_or("Swarm");
             let rows: Vec<SeatRow> = seats.iter().map(|seat| seat.row()).collect();
+            let mut extra: Vec<c::Element> =
+                rows.iter().map(|row| row.element_in_swarm(ctx)).collect();
+            if cwd.is_some() {
+                extra.push(ui::modules::swarm_card::workdir_row(swarm, cwd, false, ctx));
+            }
             let card = SwarmCard {
                 key: swarm.to_owned(),
                 name: name.to_owned(),
                 color: Color::hex(SWARM).0,
-                extra: rows.iter().map(|row| row.element_in_swarm(ctx)).collect(),
+                extra,
+                // A swarm with nobody in it recedes, as an unfocused one does on the desktop.
+                unfocused: rows.is_empty(),
                 seats: rows,
                 expanded: true,
                 closed: false,
-                unfocused: false,
                 tabs: Vec::new(),
                 body: true,
                 new_seat: can_create,
+                new_seat_key: false,
                 shadows: Vec::new(),
             };
             let layout = card.element(ctx).layout(bounds, ctx, &Metrics).ok()?;
@@ -697,23 +857,32 @@ impl Inbox {
             })
             .flatten()
             .map(Card::NewSwarm);
-        let usage = self
-            .usage
-            .as_ref()
-            .map(|usage| usage_strip(usage, self.now))
-            .filter(|strip| !strip.machine.is_empty() || !strip.providers.is_empty())
-            .and_then(|strip| {
-                let inner = (self.width.get() - 2. * USAGE_PAD[0]).max(0.);
-                ui::modules::title_bar::usage_card(&strip, inner)
-                    .layout(Rect::new(0., 0., inner, 0.), ctx, &Metrics)
-                    .ok()
+        let machine = (!self.machine.is_empty())
+            .then(|| {
+                self.machine_card(
+                    &self.machine,
+                    self.online(),
+                    self.seats.len(),
+                    self.usage.as_ref(),
+                    true,
+                )
             })
-            .map(Card::Usage);
-        usage
+            .flatten()
+            .map(|layout| Card::Machine { peer: None, layout });
+        let peers = self.peers.iter().enumerate().filter_map(|(index, peer)| {
+            let layout =
+                self.machine_card(&peer.name, peer.online, peer.seats, peer.usage.as_ref(), false)?;
+            Some(Card::Machine {
+                peer: Some(index),
+                layout,
+            })
+        });
+        machine
             .into_iter()
             .chain(self.questions.items.iter().map(Card::Question))
             .chain(cards)
             .chain(creator)
+            .chain(peers)
     }
 
     fn seat(&self, id: &str) -> Option<&Seat> {
@@ -756,6 +925,15 @@ impl Inbox {
                 .to_owned()
         };
         match step {
+            Step::Machine { peer, name } => (
+                name.clone(),
+                vec![row(
+                    "Forget this Mac",
+                    "pair again from its QR code",
+                    true,
+                    Pick::Forget(*peer),
+                )],
+            ),
             Step::Swarm { swarm, name } => (
                 name.clone(),
                 vec![
@@ -945,7 +1123,7 @@ impl Inbox {
     fn key(&self, index: usize) -> Option<String> {
         Some(match self.card(index)? {
             Card::Question(q) => q.item.clone(),
-            Card::Swarm { .. } | Card::Usage(_) | Card::NewSwarm(_) => return None,
+            Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) => return None,
         })
     }
 
@@ -973,6 +1151,13 @@ impl Inbox {
                     .into_iter()
                     .filter_map(|v| serde_json::from_value(v).ok())
                     .collect();
+            }
+            Incoming::Swarms(rows) => {
+                self.swarms = Some(
+                    rows.into_iter()
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect(),
+                );
             }
             Incoming::Usage(usage) => self.usage = Some(usage),
             Incoming::Catalog(catalog) => self.catalog = Some(catalog),
@@ -1073,6 +1258,10 @@ impl Inbox {
                 }
                 return;
             }
+            Action::Machine(peer) => {
+                self.switch = Some(*peer);
+                return;
+            }
             Action::Menu(step) => {
                 self.sheet = Some(step.clone());
                 self.focus = None;
@@ -1093,6 +1282,7 @@ impl Inbox {
                 match choice.pick {
                     Pick::Step(next) => self.sheet = Some(next),
                     Pick::Compose(seat) => self.compose = Some(seat),
+                    Pick::Forget(peer) => self.forget = Some(peer),
                     Pick::Send(label, mut request) => {
                         let op_id = op_id();
                         if let Some(body) =
@@ -1118,7 +1308,7 @@ impl Inbox {
         let draft = self.drafts.get(&key).cloned().unwrap_or_default();
         let question = match self.card(index) {
             Some(Card::Question(question)) => question,
-            Some(Card::Swarm { .. } | Card::Usage(_) | Card::NewSwarm(_)) | None => return,
+            Some(Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_)) | None => return,
         };
         if self.answers.contains_key(&question.item) {
             return;
@@ -1128,6 +1318,7 @@ impl Inbox {
             Action::Edit(_)
             | Action::Seat(_)
             | Action::Send
+            | Action::Machine(_)
             | Action::Menu(_)
             | Action::Pick(_)
             | Action::Dismiss => return,
@@ -1161,7 +1352,7 @@ impl Inbox {
         self.focus = None;
     }
 
-    pub(crate) fn layout(&self, screen: Rect, safe: Rect, scale: f32) -> Frame {
+    pub(crate) fn layout(&self, screen: Rect, safe: Rect) -> Frame {
         let palette = Palette::of(self.dark);
         let ctx = DrawCtx::new(palette.theme, Density::Comfortable);
         let (surface, choice, accent, status) =
@@ -1172,33 +1363,29 @@ impl Inbox {
         let margin = GUTTER.min(safe.w * 0.1);
         let x = safe.x + margin;
         let width = (safe.w - margin * 2.).max(0.);
-        // One line: which Mac, and whether it is reachable. Nothing else earns the space.
-        let head_y = safe.y + 6.;
+        // The open Mac's card says which Mac this is. A line above it appears only
+        // with something to say: a request running or refused, or a link that is not up.
         let danger = Color::hex(if self.dark { "#ff8a80" } else { "#c0392b" });
-        let (head, head_color) = match &self.notice {
-            Some((text, true)) => (text.as_str(), danger),
-            Some((text, false)) => (text.as_str(), accent),
-            None => (self.status.as_str(), ctx.muted()),
+        let head = match &self.notice {
+            Some((text, true)) => Some((text.as_str(), danger)),
+            Some((text, false)) => Some((text.as_str(), accent)),
+            None if self.machine.is_empty() || !self.online() => {
+                Some((self.status.as_str(), ctx.muted()))
+            }
+            None => None,
         };
-        label(
-            &mut draw,
-            Rect::new(x + 2., head_y, width, 20.),
-            head,
-            14.,
-            650,
-            head_color,
-        );
-        let rule = Rect::new(x, head_y + 28., width, 1.);
-        Hairline.paint(
-            rule,
-            &AtomCtx {
-                draw: ctx,
-                measure: &Metrics,
-                scale,
-            },
-            &mut draw,
-        );
-        let mut y = rule.y + 10.;
+        let mut y = safe.y + 8.;
+        if let Some((head, head_color)) = head {
+            label(
+                &mut draw,
+                Rect::new(x + 2., y - 2., width, 20.),
+                head,
+                14.,
+                650,
+                head_color,
+            );
+            y += 28.;
+        }
         self.width.set(width);
         let ui_ctx = self.ui_ctx();
         let mut controls = Vec::new();
@@ -1258,6 +1445,22 @@ impl Inbox {
             let height = card.height();
             next_top += height + GAP;
             if top + height <= clip.y || top >= clip.bottom() {
+                continue;
+            }
+            if let Card::Machine { peer, layout } = &card {
+                paint_at(layout, ui_ctx, [x, top], &mut draw);
+                let bounds = Rect::new(x, top, width, height);
+                let name = peer.map_or(&self.machine, |index| &self.peers[index].name);
+                if let Some(index) = peer {
+                    controls.push((bounds, Action::Machine(*index)));
+                }
+                holds.push((
+                    bounds,
+                    Action::Menu(Step::Machine {
+                        peer: *peer,
+                        name: name.clone(),
+                    }),
+                ));
                 continue;
             }
             if let Card::NewSwarm(layout) = &card {
@@ -1322,11 +1525,7 @@ impl Inbox {
             let inner = Rect::new(x + 14., top + 10., (width - 28.).max(0.), height - 20.);
             let question = match card {
                 Card::Question(question) => question,
-                Card::Swarm { .. } | Card::NewSwarm(_) => continue,
-                Card::Usage(layout) => {
-                    paint_at(&layout, ui_ctx, [x + USAGE_PAD[0], top + USAGE_PAD[1]], &mut draw);
-                    continue;
-                }
+                Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) => continue,
             };
             label(&mut draw, inner, question.who(), 19., 700, ctx.fg());
             let meta = [question.role.as_str(), question.node.as_str()]
@@ -1666,7 +1865,7 @@ mod tests {
 
     #[test]
     fn lays_out_and_paints_inbox_question() {
-        let frame = Inbox::fixture().layout(SCREEN, SAFE, 1.);
+        let frame = Inbox::fixture().layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
         let question = frame
             .draw
@@ -1739,7 +1938,7 @@ mod tests {
     #[test]
     fn accepts_visible_choices_once_and_clips_scroll_hits() {
         let mut inbox = Inbox::fixture();
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(frame.max_scroll > 0.);
         let hit = frame
             .hit([80., frame.clip.y + 110.])
@@ -1747,14 +1946,14 @@ mod tests {
         inbox.act(hit);
         inbox.act(Action::Answer(0, json!("Full suite")));
         assert_eq!(inbox.answers["q1"], "Smoke");
-        let updated = inbox.layout(SCREEN, SAFE, 1.);
+        let updated = inbox.layout(SCREEN, SAFE);
         assert!(labels(&updated).contains(&"answered"));
         assert!(updated.hit([80., updated.clip.y + 110.]).is_none());
         assert!(labels(&updated).contains(&"Yes"));
         assert!(labels(&updated).contains(&"No"));
         assert!(labels(&updated).contains(&"Approve"));
         inbox.scroll = 10_000.;
-        let bottom = inbox.layout(SCREEN, SAFE, 1.);
+        let bottom = inbox.layout(SCREEN, SAFE);
         assert!(labels(&bottom).contains(&"Answer on the desktop"));
         assert!(bottom.hit([80., bottom.clip.y - 1.]).is_none());
     }
@@ -1763,7 +1962,7 @@ mod tests {
     fn records_text_and_numbers_as_typed_values() {
         let mut inbox = Inbox::fixture();
         inbox.act(Action::Edit(3));
-        let editing = inbox.layout(SCREEN, SAFE, 1.);
+        let editing = inbox.layout(SCREEN, SAFE);
         assert!(matches!(
             editing.hit([80., editing.clip.y + 110.]),
             Some(Action::Edit(3))
@@ -1804,7 +2003,7 @@ mod tests {
             json!({"id":"A2","name":"corvin","role":"architect","harness":"bboxy450-harness","swarm":"W1","swarm_name":"term","rich":true,"activity":{"kind":"waiting","waiting":"question"},"title":""}),
         ]));
         inbox.dark = false;
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
         let text = labels(&frame);
         let at = |label: &str| text.iter().position(|t| *t == label).expect(label);
@@ -1868,12 +2067,12 @@ mod tests {
         inbox.act(Action::Menu(Step::Seat { seat: "A2".into() }));
         assert!(pick(&mut inbox, "Message").is_none());
         assert!(inbox.editing() && inbox.sheet.is_none());
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(labels(&frame).contains(&"Message corvin"));
         inbox.type_text("stop and summarise");
         inbox.type_text("!");
         inbox.backspace();
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
         assert!(labels(&frame).contains(&"stop and summarise"));
         let (send, _) = frame.bar.first().expect("a send button");
@@ -1884,11 +2083,11 @@ mod tests {
         ));
         assert!(!inbox.editing());
         inbox.receive(Incoming::Steered { error: None });
-        assert!(labels(&inbox.layout(SCREEN, SAFE, 1.)).contains(&"Sent"));
+        assert!(labels(&inbox.layout(SCREEN, SAFE)).contains(&"Sent"));
         inbox.receive(Incoming::Steered {
             error: Some("closed".into()),
         });
-        assert!(labels(&inbox.layout(SCREEN, SAFE, 1.)).contains(&"Not sent: closed"));
+        assert!(labels(&inbox.layout(SCREEN, SAFE)).contains(&"Not sent: closed"));
         // An empty message sends nothing; the return key sends like the button.
         inbox.act(Action::Menu(Step::Seat { seat: "A2".into() }));
         pick(&mut inbox, "Message");
@@ -1912,7 +2111,7 @@ mod tests {
 
     /// Take the sheet row with this title and return what the link was asked to send.
     fn pick(inbox: &mut Inbox, title: &str) -> Option<Value> {
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
         let step = inbox.sheet.clone().expect("a sheet is open");
         let row = inbox
@@ -1932,7 +2131,7 @@ mod tests {
     #[test]
     fn nothing_can_be_created_until_the_mac_says_what_it_offers() {
         let mut inbox = control_inbox();
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(
             frame.holds.is_empty()
                 && !frame
@@ -1942,7 +2141,7 @@ mod tests {
             "no menus before the catalog"
         );
         inbox.receive(Incoming::Catalog(serde_json::from_str(CATALOG).unwrap()));
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
         // A long press on a seat is its menu; a tap still opens it.
         let row = centre(&frame, |a| matches!(a, Action::Seat(id) if id == "A1"));
@@ -1992,13 +2191,13 @@ mod tests {
         assert!(inbox.sheet.is_none());
 
         // The request shows while it runs; a refusal stays, in the Mac's words.
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(labels(&frame).contains(&"Starting bboxy450-harness…"));
         inbox.receive(Incoming::Done {
             op_id: op,
             error: Some("no folder".into()),
         });
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(labels(&frame).contains(&"Starting bboxy450-harness: no folder"));
     }
 
@@ -2024,7 +2223,7 @@ mod tests {
             op_id: op,
             error: None,
         });
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(
             labels(&frame).contains(&"Not paired · scan the QR code on your Mac"),
             "the status line returns"
@@ -2069,7 +2268,7 @@ mod tests {
             "closing asks first"
         );
         // A tap outside the rows, or on Cancel, closes the sheet and sends nothing.
-        let frame = inbox.layout(SCREEN, SAFE, 1.);
+        let frame = inbox.layout(SCREEN, SAFE);
         assert!(matches!(
             frame.hit([10., SAFE.y + 4.]),
             Some(Action::Dismiss)
@@ -2114,18 +2313,83 @@ mod tests {
 
         let mut inbox = Inbox::unpaired();
         inbox.now = 1_000_000;
-        let before = inbox.layout(SCREEN, SAFE, 1.);
+        let before = inbox.layout(SCREEN, SAFE);
         assert_eq!(
             labels(&before),
             ["Not paired · scan the QR code on your Mac"],
             "an unpaired app shows what to do and nothing else"
         );
-        inbox.receive(Incoming::Usage(usage));
-        let text_owned = inbox.layout(SCREEN, SAFE, 1.);
-        let text = labels(&text_owned);
-        for want in ["CPU", "93%", "Claude", "Weekly (Fable)", "77% Used", "At this pace, limit before reset", "Codex"] {
+
+        let mut inbox = Inbox::paired("Studio");
+        inbox.now = 1_000_000;
+        inbox.receive(Incoming::Usage(usage.clone()));
+        let dialing = inbox.layout(SCREEN, SAFE);
+        assert!(
+            labels(&dialing).contains(&"Connecting to Studio…"),
+            "a link that is not up says so above the card"
+        );
+        inbox.receive(Incoming::Status("Connected to Studio".into()));
+        let frame = inbox.layout(SCREEN, SAFE);
+        let text = labels(&frame);
+        for want in ["STUDIO", "CPU", "93%", "Claude", "Weekly (Fable)", "77% Used", "At this pace, limit before reset", "Codex"] {
             assert!(text.contains(&want), "{want}: {text:?}");
         }
-        assert!(!text.iter().any(|t| t.contains("Click to refresh")), "nothing to click on the phone");
+        assert!(
+            !text.iter().any(|t| t.contains("Connected to") || t.contains("Click to refresh")),
+            "the card names the Mac; nothing repeats it and nothing asks for a click: {text:?}"
+        );
+    }
+
+    #[test]
+    fn every_swarm_and_every_mac_has_a_card() {
+        let mut inbox = Inbox::paired("Studio");
+        inbox.receive(Incoming::Status("Connected to Studio".into()));
+        inbox.receive(Incoming::Swarms(vec![
+            json!({"id": "W1", "name": "term", "cwd": "/Users/me/dev/bboxy450-term"}),
+            json!({"id": "W2", "name": null, "cwd": "/Users/me/dev/games"}),
+        ]));
+        inbox.receive(Incoming::Seats(vec![json!({
+            "id": "S1", "generation": 1, "name": "Vesper", "role": "solo", "swarm": "W1",
+            "swarm_name": "term", "harness": "bboxy450-harness", "rich": true,
+        })]));
+        inbox.peers = vec![Peer {
+            name: "Laptop".into(),
+            online: false,
+            seats: 3,
+            usage: Some(json!({"machine": {"cpu": 4, "memory": 30, "disk": 50}})),
+        }];
+        let frame = inbox.layout(SCREEN, SAFE);
+        let text = labels(&frame);
+        for want in ["TERM", "cwd: bboxy450-term", "GAMES", "cwd: games", "LAPTOP", "DISK"] {
+            assert!(text.contains(&want), "{want}: {text:?}");
+        }
+        assert!(
+            !text.iter().any(|t| t.contains('⌘') || *t == "Default"),
+            "no keyboard badge and no folder reset on a phone: {text:?}"
+        );
+        assert!(
+            !text.contains(&"Claude"),
+            "another Mac shows its machine meters, not its accounts"
+        );
+
+        // A tap on the other Mac asks the app to open it; a hold offers to forget it.
+        let peer = frame
+            .controls
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Machine(0)))
+            .map(|(_, action)| action.clone())
+            .expect("the other Mac is a control");
+        inbox.act(peer);
+        assert_eq!(inbox.switch.take(), Some(0));
+        let menu = frame
+            .holds
+            .iter()
+            .find(|(_, a)| matches!(a, Action::Menu(Step::Machine { peer: Some(0), .. })))
+            .map(|(_, action)| action.clone())
+            .expect("the other Mac has a menu");
+        inbox.act(menu);
+        inbox.act(Action::Pick(0));
+        assert_eq!(inbox.forget.take(), Some(Some(0)));
+        assert_eq!(inbox.peer().seats, 1);
     }
 }

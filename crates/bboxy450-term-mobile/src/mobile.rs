@@ -222,6 +222,8 @@ fn run(event_loop: EventLoop<()>) {
         gesture: None,
         link: None,
         pair: None,
+        parked: Vec::new(),
+        loaded: false,
         seat: None,
         keyboard: 0.,
         recording: false,
@@ -434,13 +436,35 @@ struct Gesture {
     started: std::time::Instant,
 }
 
+/// A paired Mac that is not the open one.
+struct Parked {
+    pair: Pair,
+    link: Link,
+    inbox: Inbox,
+}
+
+impl Parked {
+    fn start(pair: Pair) -> Self {
+        Self {
+            inbox: Inbox::paired(&pair.name),
+            link: Link::start(pair.clone(), wake),
+            pair,
+        }
+    }
+}
+
 struct App {
     window: Option<Arc<Window>>,
     display: Option<Display>,
     inbox: Inbox,
     gesture: Option<Gesture>,
+    /// The open Mac: its link and pairing. `inbox` is its list.
     link: Option<Link>,
     pair: Option<Pair>,
+    /// The other paired Macs, each with its link up and its own list filling.
+    parked: Vec<Parked>,
+    /// The stored pairs have been read.
+    loaded: bool,
     /// The open harness seat; `None` shows the list.
     seat: Option<SeatView>,
     /// The system keyboard's height in points, 0 when it is down.
@@ -614,11 +638,9 @@ impl App {
         bar_label(&mut list, [16., top + 5.], "‹", 24., 500, palette.accent);
         let mut x = back.right();
         if let Some(row) = row {
-            let (state, color) = row.status(self.inbox.dark);
-            list.rect(Rect::new(x, top + 16., 8., 8.), 4., color);
+            list.rect(Rect::new(x, top + 16., 8., 8.), 4., row.tone(self.inbox.dark));
             x += 14.;
             bar_label(&mut list, [x, top + 10.], &row.name, 15., 700, ctx.fg());
-            let _ = state;
         }
         // The swarm and this seat's place among its tabs; a notice replaces it.
         let line = self.notice.clone().or_else(|| {
@@ -869,40 +891,120 @@ impl App {
         window.request_redraw();
     }
 
-    /// Apply a pairing link, start the saved link, and move messages both ways.
+    /// Keep the paired Macs, the open one first.
+    fn save_pairs(&self) {
+        let pairs: Vec<Pair> = self
+            .pair
+            .iter()
+            .chain(self.parked.iter().map(|p| &p.pair))
+            .cloned()
+            .collect();
+        if let Err(error) = Pair::save_all(&pairs) {
+            report(&format!("BBOXY_PAIR_ERROR {error}"));
+        }
+    }
+
+    /// Make `mac` the open Mac; the one that was open is parked first in the list.
+    fn open_mac(&mut self, mac: Parked) {
+        self.close_seat();
+        let dark = self.inbox.dark;
+        let before = std::mem::replace(&mut self.inbox, mac.inbox);
+        self.inbox.dark = dark;
+        if let (Some(pair), Some(link)) =
+            (self.pair.replace(mac.pair), self.link.replace(mac.link))
+        {
+            let mut inbox = before;
+            inbox.peers.clear();
+            self.parked.insert(0, Parked { pair, link, inbox });
+        }
+    }
+
+    /// Pair with a Mac: a new one opens beside the others, a known one is dialed
+    /// again with its new token.
+    fn pair_with(&mut self, pair: Pair) {
+        if self.pair.as_ref().is_some_and(|open| open.host == pair.host) {
+            self.pair = None;
+            self.link = None;
+        }
+        self.parked.retain(|mac| mac.pair.host != pair.host);
+        self.open_mac(Parked::start(pair));
+        self.save_pairs();
+    }
+
+    /// Forget a parked Mac, or the open one (`None`): the next Mac opens in its place.
+    fn forget(&mut self, peer: Option<usize>) {
+        match peer {
+            Some(index) if index < self.parked.len() => drop(self.parked.remove(index)),
+            Some(_) => return,
+            None => {
+                self.pair = None;
+                self.link = None;
+                if self.parked.is_empty() {
+                    self.close_seat();
+                    let dark = self.inbox.dark;
+                    self.inbox = Inbox::unpaired();
+                    self.inbox.dark = dark;
+                } else {
+                    let next = self.parked.remove(0);
+                    self.open_mac(next);
+                }
+            }
+        }
+        self.save_pairs();
+    }
+
+    /// Apply a pairing link, start the saved links, and move messages both ways.
     fn pump(&mut self) {
         self.pump_seat();
+        if !self.loaded {
+            self.loaded = true;
+            // Stored last-open first: park them in reverse so the first ends up open.
+            for pair in Pair::load_all().into_iter().rev() {
+                self.open_mac(Parked::start(pair));
+            }
+        }
         if let Some(url) = PAIR_URL.lock().unwrap().take() {
             match Pair::from_url(&url) {
                 Some(pair) => {
-                    if let Err(error) = pair.save() {
-                        report(&format!("BBOXY_PAIR_ERROR {error}"));
-                    }
                     report(&format!("BBOXY_PAIRED {}", pair.host));
-                    self.close_seat();
-                    self.pair = Some(pair.clone());
-                    self.link = Some(Link::start(pair, wake));
+                    self.pair_with(pair);
                 }
                 None => report("BBOXY_PAIR_ERROR not a bboxy pairing link"),
             }
         }
-        if self.link.is_none()
-            && let Some(pair) = Pair::load()
-        {
-            self.pair = Some(pair.clone());
-            self.link = Some(Link::start(pair, wake));
-        }
-        let Some(link) = &self.link else { return };
         let mut changed = false;
-        while let Ok(message) = link.rx.try_recv() {
-            self.inbox.receive(message);
+        if let Some(index) = self.inbox.switch.take()
+            && index < self.parked.len()
+        {
+            let mac = self.parked.remove(index);
+            self.open_mac(mac);
+            self.save_pairs();
             changed = true;
         }
-        for message in self.inbox.outbox.drain(..) {
-            link.send(message);
+        if let Some(peer) = self.inbox.forget.take() {
+            self.forget(peer);
+            changed = true;
         }
-        if changed && let Some(window) = &self.window {
-            window.request_redraw();
+        if let Some(link) = &self.link {
+            while let Ok(message) = link.rx.try_recv() {
+                self.inbox.receive(message);
+                changed = true;
+            }
+            for message in self.inbox.outbox.drain(..) {
+                link.send(message);
+            }
+        }
+        for mac in &mut self.parked {
+            while let Ok(message) = mac.link.rx.try_recv() {
+                mac.inbox.receive(message);
+                changed = true;
+            }
+        }
+        if changed {
+            self.inbox.peers = self.parked.iter().map(|mac| mac.inbox.peer()).collect();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -929,7 +1031,7 @@ impl App {
             touch.location.y as f32 / scale,
         ];
         if touch.phase == TouchPhase::Started && self.gesture.is_none() {
-            let frame = self.inbox.layout(screen, safe, scale);
+            let frame = self.inbox.layout(screen, safe);
             self.gesture = Some(Gesture {
                 id: touch.id,
                 origin: point,
@@ -951,11 +1053,11 @@ impl App {
         gesture.dragging |= dx.hypot(dy) >= 8.;
         match touch.phase {
             TouchPhase::Moved | TouchPhase::Ended if gesture.dragging => {
-                let frame = self.inbox.layout(screen, safe, scale);
+                let frame = self.inbox.layout(screen, safe);
                 self.inbox.scroll = (gesture.scroll - dy).clamp(0., frame.max_scroll);
             }
             TouchPhase::Ended => {
-                let frame = self.inbox.layout(screen, safe, scale);
+                let frame = self.inbox.layout(screen, safe);
                 let held = gesture.started.elapsed() >= std::time::Duration::from_millis(450);
                 let action = if held {
                     frame.hold(point)
@@ -1060,7 +1162,7 @@ impl ApplicationHandler for App {
                 if self.display.is_none() {
                     return;
                 }
-                let (screen, safe, scale) = viewport(&window);
+                let (screen, safe, _) = viewport(&window);
                 let drawn = match self.seat_screen(screen, safe) {
                     Some(layout) => {
                         let images = self.seat.as_ref().map_or(&[][..], |s| &s.shot.images[..]);
@@ -1070,7 +1172,7 @@ impl ApplicationHandler for App {
                         display.draw(&window, &layout.list, Some(&layout.over), images)
                     }
                     None => {
-                        let frame = self.inbox.layout(screen, safe, scale);
+                        let frame = self.inbox.layout(screen, safe);
                         let Some(display) = &mut self.display else {
                             return;
                         };
