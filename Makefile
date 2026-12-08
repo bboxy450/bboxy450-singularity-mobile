@@ -22,7 +22,7 @@ help:
 	  'make test                      Run fixture tests and render the Inbox on the host' \
 	  'make test-formal               Check the bounded fixture lifecycle model' \
 	  'make test-licenses             Verify license and attribution notices' \
-	  'make ios-sim                   Build the unsigned iOS Simulator bundle' \
+	  'make ios-sim                   Build the iOS Simulator bundle; install it if one is booted' \
 	  'make ios-smoke                 Boot, launch and capture the iOS Simulator' \
 	  'make ios-archive [BUILD=n]     Build the device app into target/ios/*.xcarchive' \
 	  'make ios-ipa                   Sign the archive into an App Store IPA (no upload)' \
@@ -57,6 +57,8 @@ ios-sim:
 	  -framework IOSurface -framework Security \
 	  -framework ImageIO -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
 	  -o "$(IOS_BUNDLE)/bboxy450-term-mobile"
+	@if xcrun simctl list devices booted | grep -q Booted; then \
+	  xcrun simctl install booted "$(IOS_BUNDLE)" && echo "installed in the booted simulator"; fi
 
 ios-smoke: ios-sim
 	python3 scripts/smoke.py ios

@@ -149,6 +149,22 @@ fn clock(ms: u64) -> String {
     format!("{:02}:{:02}", at.tm_hour, at.tm_min)
 }
 
+/// A chat message as the phone shows it: its first four lines and at most 280
+/// characters, then "…". The phone is for a glance; the Mac keeps the full text.
+fn glance(text: &str) -> String {
+    const LINES: usize = 4;
+    const CHARS: usize = 280;
+    let text = text.trim();
+    let mut out: String = text.lines().take(LINES).collect::<Vec<_>>().join("\n");
+    if out.chars().count() > CHARS {
+        out = out.chars().take(CHARS).collect::<String>().trim_end().to_owned();
+    }
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
+
 /// "Resets Fri 8:00 AM", or "Resets at 11:40 AM" on the same local day.
 // Copied from bboxy450-term (https://github.com/bboxy450/bboxy450-term),
 // crates/bboxy450-usage/src/lib.rs `reset_label`: that crate carries account
@@ -1048,7 +1064,7 @@ impl Inbox {
                             }),
                             from,
                             role: if operator { "operator".into() } else { text(row, "role") },
-                            text: text(row, "text"),
+                            text: glance(&text(row, "text")),
                             ts,
                             time: ts.map(clock).unwrap_or_default(),
                             kind: Some("text".into()),
@@ -2494,6 +2510,16 @@ mod tests {
         ));
         let swarm = centre(&frame, |a| matches!(a, Action::Menu(Step::Folder)));
         assert!(matches!(frame.hit(swarm), Some(Action::Menu(Step::Folder))));
+    }
+
+    #[test]
+    fn a_long_chat_message_shows_its_first_lines() {
+        assert_eq!(glance("landed it"), "landed it");
+        assert_eq!(glance("a\nb\nc\nd\ne\nf"), "a\nb\nc\nd…");
+        let long = "x".repeat(1000);
+        assert_eq!(glance(&long).chars().count(), 281);
+        assert!(glance(&long).ends_with('…'));
+        assert_eq!(glance("  é  "), "é");
     }
 
     #[test]
