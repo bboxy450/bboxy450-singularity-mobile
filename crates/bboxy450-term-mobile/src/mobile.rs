@@ -224,6 +224,7 @@ fn run(event_loop: EventLoop<()>) {
         pair: None,
         parked: Vec::new(),
         loaded: false,
+        auto_open: std::env::var("BBOXY_OPEN_SEAT").ok(),
         seat: None,
         keyboard: 0.,
         recording: false,
@@ -465,6 +466,9 @@ struct App {
     parked: Vec<Parked>,
     /// The stored pairs have been read.
     loaded: bool,
+    /// `BBOXY_OPEN_SEAT=<name>`: open this harness seat once the Mac lists it, so a
+    /// script can check the seat screen without a tap.
+    auto_open: Option<String>,
     /// The open harness seat; `None` shows the list.
     seat: Option<SeatView>,
     /// The system keyboard's height in points, 0 when it is down.
@@ -955,6 +959,11 @@ impl App {
 
     /// Apply a pairing link, start the saved links, and move messages both ways.
     fn pump(&mut self) {
+        if let Some(id) = self.auto_open.as_deref().and_then(|name| self.inbox.rich_named(name)) {
+            report(&format!("BBOXY_OPEN_SEAT {id}"));
+            self.auto_open = None;
+            self.inbox.open = Some(id);
+        }
         self.pump_seat();
         if !self.loaded {
             self.loaded = true;

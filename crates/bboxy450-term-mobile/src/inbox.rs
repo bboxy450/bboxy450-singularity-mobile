@@ -885,6 +885,13 @@ impl Inbox {
             .chain(peers)
     }
 
+    /// The first harness seat with this name, for the launch hook that opens one.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn rich_named(&self, name: &str) -> Option<String> {
+        let seat = self.seats.iter().find(|s| s.rich && s.name == name)?;
+        Some(seat.id.clone())
+    }
+
     fn seat(&self, id: &str) -> Option<&Seat> {
         self.seats.iter().find(|s| s.id == id)
     }
