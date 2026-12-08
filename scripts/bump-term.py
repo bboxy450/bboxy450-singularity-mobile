@@ -47,6 +47,8 @@ def bump(revision):
     original_lock = lock.read_bytes()
     git("checkout", "--detach", sha, cwd=child)
     try:
+        # The seat screen runs the harness the kit pins; move it with the kit.
+        git("submodule", "update", "--init", "--", "crates/bboxy450-harness", cwd=child)
         subprocess.run(["cargo", "metadata", "--format-version", "1", "--filter-platform",
                         "aarch64-apple-darwin"], cwd=root, env=env, check=True, timeout=180, stdout=subprocess.DEVNULL)
         git("add", "--", member, lock.name)

@@ -4,13 +4,18 @@
 // Credit copied, adapted and translated reuse accurately; independent inspiration credit requested.
 // Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
-use crate::inbox::{Frame, Inbox};
+use crate::inbox::{Inbox, Palette};
 use crate::link::{Link, Pair};
+use crate::seat::{self, SeatView};
 use bbt_render::{
-    chrome::{ChromeRenderer, ChromeTarget, icons::Assets},
+    chrome::{ChromeRenderer, ChromeTarget, icons::Image},
     device::DeviceContext,
 };
-use bbt_ui_model::layout::Rect;
+use bbt_ui::Density;
+use bbt_ui_model::{
+    draw::{DrawCtx, DrawList, TextStyle, TypeScale},
+    layout::Rect,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::CurrentSurfaceTexture;
 use winit::{
@@ -26,6 +31,130 @@ use winit::{
 static PROXY: OnceLock<EventLoopProxy<()>> = OnceLock::new();
 /// A `bboxy://pair?...` link the system opened the app with, not yet applied.
 static PAIR_URL: Mutex<Option<String>> = Mutex::new(None);
+
+/// What the platform shell (apps/ios/main.m) reports between frames.
+enum Native {
+    Png(Vec<u8>),
+    File(String, Vec<u8>),
+    /// Dictated text so far, and whether the recogniser has finished.
+    Voice(String, bool),
+    /// Dictation stopped; `Some` says why it could not run.
+    VoiceEnded(Option<String>),
+    Keyboard(f32),
+}
+static NATIVE: Mutex<Vec<Native>> = Mutex::new(Vec::new());
+
+fn native(event: Native) {
+    NATIVE.lock().unwrap().push(event);
+    wake();
+}
+
+#[cfg(target_os = "ios")]
+mod shell {
+    use super::{Native, native};
+    use std::ffi::{CStr, c_char};
+
+    /// The shell's side, registered by apps/ios/main.m before the event loop starts.
+    #[derive(Clone, Copy)]
+    struct Shell {
+        is_dark: extern "C" fn() -> bool,
+        attach: extern "C" fn(),
+        voice: extern "C" fn(bool),
+    }
+    static SHELL: std::sync::OnceLock<Shell> = std::sync::OnceLock::new();
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_shell(
+        is_dark: extern "C" fn() -> bool,
+        attach: extern "C" fn(),
+        voice: extern "C" fn(bool),
+    ) {
+        let _ = SHELL.set(Shell {
+            is_dark,
+            attach,
+            voice,
+        });
+    }
+    // Each runs UIKit work on the main thread, the thread winit runs this loop on.
+    pub(super) fn is_dark() -> bool {
+        SHELL.get().is_none_or(|shell| (shell.is_dark)())
+    }
+    pub(super) fn attach() {
+        if let Some(shell) = SHELL.get() {
+            (shell.attach)();
+        }
+    }
+    pub(super) fn voice(start: bool) {
+        if let Some(shell) = SHELL.get() {
+            (shell.voice)(start);
+        }
+    }
+
+    /// # Safety
+    /// `text` is NUL-terminated UTF-8 or null, valid for the call.
+    unsafe fn string(text: *const c_char) -> Option<String> {
+        (!text.is_null()).then(|| {
+            // SAFETY: the caller's contract.
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+    /// # Safety
+    /// `bytes` points at `len` readable bytes, valid for the call.
+    unsafe fn bytes(bytes: *const u8, len: usize) -> Vec<u8> {
+        if bytes.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: the caller's contract.
+        unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+    }
+
+    /// A picked image, as PNG.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_image(data: *const u8, len: usize) {
+        // SAFETY: main.m passes an NSData's bytes and length.
+        native(Native::Png(unsafe { bytes(data, len) }));
+    }
+    /// A picked file and its name.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_file(name: *const c_char, data: *const u8, len: usize) {
+        // SAFETY: main.m passes a UTF8String and an NSData's bytes and length.
+        let name = unsafe { string(name) }.unwrap_or_default();
+        native(Native::File(name, unsafe { bytes(data, len) }));
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_voice_text(text: *const c_char, done: bool) {
+        // SAFETY: main.m passes a UTF8String.
+        native(Native::Voice(
+            unsafe { string(text) }.unwrap_or_default(),
+            done,
+        ));
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_voice_ended(error: *const c_char) {
+        // SAFETY: main.m passes a UTF8String or NULL.
+        native(Native::VoiceEnded(unsafe { string(error) }));
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_keyboard(height: f32) {
+        native(Native::Keyboard(height));
+    }
+    /// The system appearance changed; the next pump reads it.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_changed() {
+        super::wake();
+    }
+}
+
+#[cfg(target_os = "android")]
+mod shell {
+    pub(super) fn is_dark() -> bool {
+        true
+    }
+    pub(super) fn attach() {}
+    pub(super) fn voice(_start: bool) {}
+}
 
 fn wake() {
     if let Some(proxy) = PROXY.get() {
@@ -85,12 +214,21 @@ fn report(message: &str) {
 
 fn run(event_loop: EventLoop<()>) {
     let _ = PROXY.set(event_loop.create_proxy());
+    // A relay socket is bound by a short relative name; see `Relay::start`.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     let mut app = App {
         window: None,
         display: None,
-        inbox: Inbox::fixture(),
+        inbox: Inbox::unpaired(),
         gesture: None,
         link: None,
+        pair: None,
+        seat: None,
+        keyboard: 0.,
+        recording: false,
+        notice: None,
+        ime: false,
+        sent_size: [0.; 2],
     };
     event_loop.run_app(&mut app).expect("mobile event loop");
 }
@@ -150,7 +288,11 @@ impl Display {
             adapter_info: adapter.get_info(),
         };
         surface.configure(&context.device, &config);
-        let chrome = ChromeRenderer::with_context(context, Assets::default())?;
+        // The harness view's icons; the Inbox draws none of its own.
+        let chrome = ChromeRenderer::with_context(
+            context,
+            bboxy450_harness::frontends::gui::assets::icons(),
+        )?;
         Ok(Self {
             surface,
             config,
@@ -159,7 +301,13 @@ impl Display {
         })
     }
 
-    fn draw(&mut self, window: &Window, frame: &Frame) -> Result<bool, Box<dyn std::error::Error>> {
+    fn draw(
+        &mut self,
+        window: &Window,
+        list: &DrawList,
+        over: Option<&DrawList>,
+        images: &[Arc<Image>],
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let size = surface_size(window);
         if size.width == 0 || size.height == 0 {
             return Ok(true);
@@ -195,18 +343,21 @@ impl Display {
         };
         let view = texture.texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
+        for image in images {
+            self.chrome.add_image(image)?;
+        }
+        let target = || ChromeTarget {
+            width: self.config.width,
+            height: self.config.height,
+            scale: window.scale_factor() as f32,
+            view: &view,
+            format: self.config.format,
+        };
         self.chrome.begin_frame();
-        self.chrome.draw(
-            &frame.draw,
-            ChromeTarget {
-                width: self.config.width,
-                height: self.config.height,
-                scale: window.scale_factor() as f32,
-                view: &view,
-                format: self.config.format,
-            },
-            &mut encoder,
-        )?;
+        self.chrome.draw(list, target(), &mut encoder)?;
+        if let Some(over) = over.filter(|over| !over.primitives.is_empty()) {
+            self.chrome.draw_overlay(over, target(), &mut encoder)?;
+        }
         self.chrome.flush();
         let queue = &self.chrome.context.queue;
         queue.submit([encoder.finish()]);
@@ -275,8 +426,11 @@ fn viewport(window: &Window) -> (Rect, Rect, f32) {
 struct Gesture {
     id: u64,
     origin: [f32; 2],
+    last: [f32; 2],
     scroll: f32,
     dragging: bool,
+    /// Decided at the first eight points of travel: sideways steps between seats.
+    sideways: bool,
 }
 
 struct App {
@@ -285,11 +439,359 @@ struct App {
     inbox: Inbox,
     gesture: Option<Gesture>,
     link: Option<Link>,
+    pair: Option<Pair>,
+    /// The open harness seat; `None` shows the list.
+    seat: Option<SeatView>,
+    /// The system keyboard's height in points, 0 when it is down.
+    keyboard: f32,
+    recording: bool,
+    /// One line in the seat bar: why dictation or an upload did not happen.
+    notice: Option<String>,
+    ime: bool,
+    sent_size: [f32; 2],
+}
+
+const BAR: f32 = 40.;
+
+/// The seat screen's own controls, above the harness view.
+#[derive(Clone, Copy)]
+enum Bar {
+    Back,
+    Attach,
+    Mic,
+}
+
+struct SeatScreen {
+    list: DrawList,
+    over: DrawList,
+    /// Where the harness view sits; its frame is drawn from this origin.
+    view: Rect,
+    controls: [(Rect, Bar); 3],
+}
+
+fn bar_label(
+    draw: &mut DrawList,
+    at: [f32; 2],
+    text: &str,
+    size: f32,
+    weight: u16,
+    color: bbt_ui_model::draw::Color,
+) {
+    draw.text(
+        Rect::new(at[0], at[1], 400., size * 1.4),
+        text,
+        TextStyle {
+            scale: TypeScale::Custom(size),
+            weight,
+            ..Default::default()
+        },
+        color,
+    );
 }
 
 impl App {
+    fn open_seat(&mut self, id: String) {
+        let Some(pair) = self.pair.clone() else {
+            return;
+        };
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let (screen, safe, _) = viewport(&window);
+        let size = [screen.w, (safe.bottom() - safe.y - BAR).max(1.)];
+        self.sent_size = size;
+        if self.recording {
+            shell::voice(false);
+            self.recording = false;
+        }
+        self.notice = None;
+        match SeatView::open(pair, id, &std::env::temp_dir(), size, self.inbox.dark, wake) {
+            Ok(view) => self.seat = Some(view),
+            Err(error) => report(&format!("BBOXY_SEAT_ERROR {error}")),
+        }
+        window.request_redraw();
+    }
+
+    fn close_seat(&mut self) {
+        if self.recording {
+            shell::voice(false);
+            self.recording = false;
+        }
+        self.seat = None;
+        self.keyboard = 0.;
+    }
+
+    /// Step to the neighbouring harness seat; `forward` is a swipe to the left.
+    fn step_seat(&mut self, forward: bool) {
+        let Some(current) = self.seat.as_ref().map(|s| s.seat.clone()) else {
+            return;
+        };
+        let seats = self.inbox.rich_seats(&current);
+        let Some(at) = seats.iter().position(|s| s.id == current) else {
+            return;
+        };
+        let next = if forward { at + 1 } else { at.wrapping_sub(1) };
+        if let Some(id) = seats.get(next).map(|s| s.id.clone()) {
+            self.open_seat(id);
+        }
+    }
+
+    /// The seat screen: a bar of the phone's own controls over the harness view.
+    fn seat_screen(&self, screen: Rect, safe: Rect) -> Option<SeatScreen> {
+        let seat = self.seat.as_ref()?;
+        let palette = Palette::of(self.inbox.dark);
+        let ctx = DrawCtx::new(palette.theme, Density::Comfortable);
+        let mut list = DrawList::default();
+        list.rect(screen, 0., palette.back);
+        let top = safe.y;
+        let seats = self.inbox.rich_seats(&seat.seat);
+        let place = seats.iter().position(|s| s.id == seat.seat);
+        let row = place.map(|at| seats[at]);
+        let back = Rect::new(0., top, 52., BAR);
+        let mic = Rect::new(screen.w - 62., top, 62., BAR);
+        let attach = Rect::new(mic.x - 44., top, 44., BAR);
+        bar_label(&mut list, [16., top + 5.], "‹", 24., 500, palette.accent);
+        let mut x = back.right();
+        if let Some(row) = row {
+            let (state, color) = row.status(self.inbox.dark);
+            list.rect(Rect::new(x, top + 16., 8., 8.), 4., color);
+            x += 14.;
+            bar_label(&mut list, [x, top + 10.], &row.name, 15., 700, ctx.fg());
+            let _ = state;
+        }
+        // The swarm and this seat's place among its tabs; a notice replaces it.
+        let line = self.notice.clone().or_else(|| {
+            let row = row?;
+            Some(format!(
+                "{} · {}/{}",
+                row.swarm_name,
+                place? + 1,
+                seats.len()
+            ))
+        });
+        if let Some(line) = line {
+            bar_label(&mut list, [x, top + 27.], &line, 10., 500, ctx.muted());
+        }
+        bar_label(
+            &mut list,
+            [attach.x + 14., top + 6.],
+            "+",
+            22.,
+            500,
+            palette.accent,
+        );
+        if self.recording {
+            list.rect(
+                Rect::new(mic.x + 2., top + 7., mic.w - 10., BAR - 14.),
+                13.,
+                bbt_ui_model::draw::Color::hex("#d8453f"),
+            );
+            bar_label(
+                &mut list,
+                [mic.x + 12., top + 11.],
+                "Stop",
+                14.,
+                700,
+                bbt_ui_model::draw::Color::hex("#ffffff"),
+            );
+        } else {
+            bar_label(
+                &mut list,
+                [mic.x + 12., top + 11.],
+                "Mic",
+                14.,
+                700,
+                palette.accent,
+            );
+        }
+        let view_top = top + BAR;
+        let bottom = if self.keyboard > 0. {
+            screen.h - self.keyboard
+        } else {
+            safe.bottom()
+        };
+        let view = Rect::new(0., view_top, screen.w, (bottom - view_top).max(1.));
+        let mut over = DrawList::default();
+        // Paint a frame only at the size it was laid out for; the next one follows.
+        if (seat.shot.size[0] - view.w).abs() < 1. {
+            list.clip(view, [0.; 4]);
+            seat::shift_list(&seat.shot.list, [view.x, view.y], &mut list);
+            list.unclip();
+            over.clip(view, [0.; 4]);
+            seat::shift_list(&seat.shot.over, [view.x, view.y], &mut over);
+            over.unclip();
+        }
+        Some(SeatScreen {
+            list,
+            over,
+            view,
+            controls: [(back, Bar::Back), (attach, Bar::Attach), (mic, Bar::Mic)],
+        })
+    }
+
+    fn seat_touch(&mut self, window: &Window, touch: Touch) {
+        let (screen, safe, scale) = viewport(window);
+        let point = [
+            touch.location.x as f32 / scale,
+            touch.location.y as f32 / scale,
+        ];
+        let Some(layout) = self.seat_screen(screen, safe) else {
+            return;
+        };
+        if touch.phase == TouchPhase::Started && self.gesture.is_none() {
+            self.gesture = Some(Gesture {
+                id: touch.id,
+                origin: point,
+                last: point,
+                scroll: 0.,
+                dragging: false,
+                sideways: false,
+            });
+        }
+        let Some(gesture) = &mut self.gesture else {
+            return;
+        };
+        if gesture.id != touch.id {
+            return;
+        }
+        let dx = point[0] - gesture.origin[0];
+        let dy = point[1] - gesture.origin[1];
+        if !gesture.dragging && dx.hypot(dy) >= 8. {
+            gesture.dragging = true;
+            gesture.sideways = dx.abs() > dy.abs() * 1.5;
+        }
+        let step = point[1] - gesture.last[1];
+        gesture.last = point;
+        let (dragging, sideways) = (gesture.dragging, gesture.sideways);
+        let local = [point[0] - layout.view.x, point[1] - layout.view.y];
+        match touch.phase {
+            TouchPhase::Moved if dragging && !sideways => {
+                if let Some(seat) = &self.seat {
+                    // The content follows the finger: down shows earlier output.
+                    seat.send(seat::Input::Drag(local, -step));
+                }
+            }
+            TouchPhase::Ended if dragging && sideways && dx.abs() >= 70. => {
+                let from_edge = gesture.origin[0] < 28.;
+                self.gesture = None;
+                if from_edge && dx > 0. {
+                    // From the left edge: back up the tree, to the swarm's seats.
+                    self.close_seat();
+                } else {
+                    self.step_seat(dx < 0.);
+                }
+                window.request_redraw();
+                return;
+            }
+            TouchPhase::Ended if !dragging => {
+                let hit = layout.controls.iter().find(|(r, _)| {
+                    point[0] >= r.x
+                        && point[0] < r.right()
+                        && point[1] >= r.y
+                        && point[1] < r.bottom()
+                });
+                match hit.map(|(_, bar)| *bar) {
+                    Some(Bar::Back) => self.close_seat(),
+                    Some(Bar::Attach) => shell::attach(),
+                    Some(Bar::Mic) => {
+                        self.recording = !self.recording;
+                        self.notice = None;
+                        shell::voice(self.recording);
+                    }
+                    None => {
+                        if let Some(seat) = &self.seat {
+                            seat.send(seat::Input::Tap(local));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.gesture = None;
+        }
+        window.request_redraw();
+    }
+
+    /// Platform events, the seat's frames and the keyboard it wants.
+    fn pump_seat(&mut self) {
+        let events: Vec<Native> = std::mem::take(&mut *NATIVE.lock().unwrap());
+        for event in events {
+            match event {
+                Native::Keyboard(height) => self.keyboard = height,
+                Native::VoiceEnded(error) => {
+                    self.recording = false;
+                    self.notice = error;
+                }
+                Native::Png(bytes) => {
+                    if let Some(seat) = &self.seat {
+                        seat.send(seat::Input::Png(bytes));
+                    }
+                }
+                Native::File(name, bytes) => {
+                    if let Some(seat) = &self.seat {
+                        seat.send(seat::Input::File(name, bytes));
+                    }
+                }
+                Native::Voice(text, done) => {
+                    if let Some(seat) = &self.seat {
+                        seat.send(if done {
+                            seat::Input::Commit(text)
+                        } else {
+                            seat::Input::Preedit(text)
+                        });
+                    }
+                }
+            }
+        }
+        self.inbox.now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let dark = shell::is_dark();
+        if dark != self.inbox.dark {
+            self.inbox.dark = dark;
+            if let Some(seat) = &self.seat {
+                seat.send(seat::Input::Dark(dark));
+            }
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if let Some(id) = self.inbox.open.take() {
+            self.open_seat(id);
+        }
+        let want_ime = match &mut self.seat {
+            Some(seat) => {
+                seat.drain();
+                seat.shot.keyboard
+            }
+            None => self.inbox.editing(),
+        };
+        if want_ime != self.ime {
+            self.ime = want_ime;
+            window.set_ime_allowed(want_ime);
+            if !want_ime {
+                self.keyboard = 0.;
+            }
+        }
+        if self.seat.is_some() {
+            let (screen, safe, _) = viewport(&window);
+            if let Some(layout) = self.seat_screen(screen, safe) {
+                let size = [layout.view.w, layout.view.h];
+                if size != self.sent_size {
+                    self.sent_size = size;
+                    if let Some(seat) = &self.seat {
+                        seat.send(seat::Input::Size(size));
+                    }
+                }
+            }
+        }
+        window.request_redraw();
+    }
+
     /// Apply a pairing link, start the saved link, and move messages both ways.
     fn pump(&mut self) {
+        self.pump_seat();
         if let Some(url) = PAIR_URL.lock().unwrap().take() {
             match Pair::from_url(&url) {
                 Some(pair) => {
@@ -297,6 +799,8 @@ impl App {
                         report(&format!("BBOXY_PAIR_ERROR {error}"));
                     }
                     report(&format!("BBOXY_PAIRED {}", pair.host));
+                    self.close_seat();
+                    self.pair = Some(pair.clone());
                     self.link = Some(Link::start(pair, wake));
                 }
                 None => report("BBOXY_PAIR_ERROR not a bboxy pairing link"),
@@ -305,6 +809,7 @@ impl App {
         if self.link.is_none()
             && let Some(pair) = Pair::load()
         {
+            self.pair = Some(pair.clone());
             self.link = Some(Link::start(pair, wake));
         }
         let Some(link) = &self.link else { return };
@@ -335,6 +840,9 @@ impl App {
     }
 
     fn touch(&mut self, window: &Window, touch: Touch) {
+        if self.seat.is_some() {
+            return self.seat_touch(window, touch);
+        }
         let (screen, safe, scale) = viewport(window);
         let point = [
             touch.location.x as f32 / scale,
@@ -345,8 +853,10 @@ impl App {
             self.gesture = Some(Gesture {
                 id: touch.id,
                 origin: point,
+                last: point,
                 scroll: self.inbox.scroll.min(frame.max_scroll),
                 dragging: false,
+                sideways: false,
             });
         }
         let Some(gesture) = &mut self.gesture else {
@@ -367,7 +877,6 @@ impl App {
                 let frame = self.inbox.layout(screen, safe, scale);
                 if let Some(action) = frame.hit(point) {
                     self.inbox.act(action);
-                    window.set_ime_allowed(self.inbox.editing());
                     self.pump();
                 }
             }
@@ -387,7 +896,7 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
-            match event_loop.create_window(Window::default_attributes().with_title("Inbox")) {
+            match event_loop.create_window(Window::default_attributes().with_title("bboxy")) {
                 Ok(window) => self.window = Some(Arc::new(window)),
                 Err(error) => {
                     report(&format!("BBOXY_INBOX_ERROR {error}"));
@@ -422,8 +931,25 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Touch(touch) if self.display.is_some() => self.touch(&window, touch),
             WindowEvent::Ime(Ime::Commit(text)) => {
-                self.inbox.type_text(&text);
+                match &self.seat {
+                    Some(seat) => seat.send(seat::Input::Insert(text)),
+                    None => self.inbox.type_text(&text),
+                }
                 window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.seat.is_some() =>
+            {
+                let Some(seat) = &self.seat else { return };
+                match event.logical_key {
+                    Key::Named(NamedKey::Backspace) => seat.send(seat::Input::Backspace),
+                    Key::Named(NamedKey::Enter) => seat.send(seat::Input::Enter),
+                    _ => {
+                        if let Some(text) = event.text {
+                            seat.send(seat::Input::Insert(text.to_string()));
+                        }
+                    }
+                }
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && self.inbox.editing() =>
@@ -440,18 +966,31 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
-                if !self.inbox.editing() {
-                    window.set_ime_allowed(false);
-                }
+                self.pump();
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                let Some(display) = &mut self.display else {
+                if self.display.is_none() {
                     return;
-                };
+                }
                 let (screen, safe, scale) = viewport(&window);
-                let frame = self.inbox.layout(screen, safe, scale);
-                match display.draw(&window, &frame) {
+                let drawn = match self.seat_screen(screen, safe) {
+                    Some(layout) => {
+                        let images = self.seat.as_ref().map_or(&[][..], |s| &s.shot.images[..]);
+                        let Some(display) = &mut self.display else {
+                            return;
+                        };
+                        display.draw(&window, &layout.list, Some(&layout.over), images)
+                    }
+                    None => {
+                        let frame = self.inbox.layout(screen, safe, scale);
+                        let Some(display) = &mut self.display else {
+                            return;
+                        };
+                        display.draw(&window, &frame.draw, None, &[])
+                    }
+                };
+                match drawn {
                     Ok(true) => {}
                     Ok(false) => {
                         self.display = None;

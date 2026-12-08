@@ -10,3 +10,7 @@ mod inbox;
 mod link;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+mod relay;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod seat;

@@ -24,6 +24,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+# The seat screen is bboxy450-harness's own GUI frontend.
+bboxy450-harness.workspace = true
+bbt-rt.workspace = true
 pollster = "0.4"
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "wgsl"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "android-native-activity"] }
@@ -34,4 +37,5 @@ android_logger = "0.15"
 log = "0.4"
 
 [dev-dependencies]
+tempfile = "3"
 bbt-yarn = { package = "bboxy450-yarn", path = "../../vendor/bboxy450-term/crates/bbt-yarn", default-features = false, features = ["macros", "model"] }

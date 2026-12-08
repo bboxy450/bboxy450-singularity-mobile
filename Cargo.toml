@@ -19,3 +19,16 @@ repository = "https://github.com/bboxy450/bboxy450-term-mobile"
 bbt-ui-model = { package = "bboxy450-ui-core", path = "vendor/bboxy450-term/crates/bbt-ui-model" }
 bbt-ui = { package = "bboxy450-ui", path = "vendor/bboxy450-term/crates/bbt-ui" }
 bbt-render = { package = "bboxy450-render", path = "vendor/bboxy450-term/crates/bbt-render" }
+bboxy450-harness = { path = "vendor/bboxy450-term/crates/bboxy450-harness", default-features = false, features = ["embedded"] }
+bbt-rt = { package = "bboxy450-rt", path = "vendor/bboxy450-term/crates/bbt-rt" }
+
+# The harness names its suite crates by version; resolve them to the vendored checkout.
+[patch.crates-io]
+bboxy450-rt = { path = "vendor/bboxy450-term/crates/bbt-rt" }
+bboxy450-yarn = { path = "vendor/bboxy450-term/crates/bbt-yarn" }
+bboxy450-tlc = { path = "vendor/bboxy450-term/crates/bboxy450-tlc" }
+bboxy450-ui = { path = "vendor/bboxy450-term/crates/bbt-ui" }
+bboxy450-doc = { path = "vendor/bboxy450-term/crates/bbt-doc" }
+bboxy450-ui-core = { path = "vendor/bboxy450-term/crates/bbt-ui-model" }
+bboxy450-render = { path = "vendor/bboxy450-term/crates/bbt-render" }
+bboxy450-term-desktop-core = { path = "vendor/bboxy450-term/crates/bboxy450-term-desktop-core" }

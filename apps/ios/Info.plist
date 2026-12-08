@@ -30,7 +30,7 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
     <key>UISupportedInterfaceOrientations</key>
     <array><string>UIInterfaceOrientationPortrait</string></array>
     <key>UIStatusBarStyle</key>
-    <string>UIStatusBarStyleLightContent</string>
+    <string>UIStatusBarStyleDefault</string>
     <key>UIViewControllerBasedStatusBarAppearance</key>
     <false/>
     <key>CFBundleURLTypes</key>
@@ -42,6 +42,10 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
             <array><string>bboxy</string></array>
         </dict>
     </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>bboxy listens while you hold a voice note for a seat, and turns it into the message text.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>bboxy turns your voice note into the message text you send to a seat.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>bboxy connects to your Mac over Tailscale to show your seats and send them messages.</string>
     <key>UIApplicationSceneManifest</key>

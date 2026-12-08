@@ -1,21 +1,34 @@
 # bboxy450-term-mobile
 
-A phone app for the bboxy450-term on your Mac. It shows which seats are working,
-waiting or failed. It answers their questions, and it steers a seat with a message,
-which can be dictated with the iOS keyboard. Most work stays on the Mac.
+A phone app for the bboxy450-term on your Mac. Most work stays on the Mac; the
+phone watches and steers.
+
+- **Swarms and seats.** Every swarm with its seats and their live state: working,
+  asks you, needs approval, failed, idle.
+- **Harness output.** Tap a bboxy harness seat to open its output: the transcript,
+  status, approvals and composer, drawn by bboxy450-harness's own view (the code the
+  Mac pane runs), over a pipe to the seat's socket. Swipe left or right to step
+  between harness seats.
+- **Other seats** get a message box; the text goes to the seat as your message.
+- **Voice.** `Mic` dictates into the draft, recognised on the phone when it can be.
+- **Attachments.** `+` adds photos and screenshots (sent as images) and files (put on
+  the Mac under `run/phone/files`; the draft gets the path).
+- **Light and dark** follow the system.
 
 The app dials the Mac's phone door over Tailscale (bboxy450-term
 `crates/bbt-mux/src/phone_door.rs`, port 47450). To pair it, create
 `~/Library/Application Support/bboxy450-term/run/phone/token` (64 hex
 characters, mode 0600), restart bboxy450-term, and open the link written to
 `run/phone/pair-url` on the phone, for example by scanning it as a QR code with
-the Camera. Until it is paired, the app shows demo questions labelled as a demo. It draws the same Rust UI kit as
+the Camera. Until it is paired, the app shows one line saying so. It draws the same Rust UI kit as
 [bboxy450-term](https://github.com/bboxy450/bboxy450-term), pinned under
 `vendor/bboxy450-term`.
 
 Start on an Apple silicon Mac with Xcode and an iOS simulator runtime from iOS 17 through 26,
 Homebrew, Rustup, Python 3.11 or newer, and cargo-nextest. Initialize a fresh checkout
-with `git submodule update --init`.
+with `git submodule update --init`, then
+`git -C vendor/bboxy450-term submodule update --init crates/bboxy450-harness` (the seat
+screen runs the harness that term pins).
 
 ## `make help`
 

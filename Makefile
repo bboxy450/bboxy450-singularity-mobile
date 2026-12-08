@@ -55,6 +55,7 @@ ios-sim:
 	  -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
 	  -framework CoreGraphics -framework CoreText -framework CoreFoundation \
 	  -framework IOSurface -framework Security \
+	  -framework ImageIO -framework Speech -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
 	  -o "$(IOS_BUNDLE)/bboxy450-term-mobile"
 
 ios-smoke: ios-sim

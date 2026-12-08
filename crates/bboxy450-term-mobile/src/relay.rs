@@ -1,0 +1,360 @@
+// Copyright 2026 Boxy (bboxy450) and contributors.
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+// Project: bboxy450-term-mobile — https://github.com/bboxy450/bboxy450-term-mobile
+// Credit copied, adapted and translated reuse accurately; independent inspiration credit requested.
+// Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
+//! A seat's harness socket, on the phone.
+//!
+//! The harness view dials a Unix socket. On the phone that socket is this relay: each
+//! connection it accepts becomes one `{"harness":{"seat":…}}` pipe through the Mac's
+//! phone door (bboxy450-term `crates/bbt-mux/src/phone_door.rs`) to the seat's own
+//! socket. The view and its protocol are the harness's, unchanged.
+//!
+//! One thing cannot cross as bytes: an image the view staged in a local file
+//! (`bboxy-intake:<path>`). The relay uploads that file with `{"blob":…}` and rewrites
+//! the reference to the Mac path the door returned, before the turn goes on.
+
+use crate::link::Pair;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+const INTAKE: &str = "bboxy-intake:";
+
+/// Dial the door and pass admission. The reader has consumed only the hello reply.
+pub(crate) fn dial(pair: &Pair) -> Result<(BufReader<TcpStream>, TcpStream), String> {
+    let addr = pair
+        .host
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("no address")?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true).ok();
+    let device = if cfg!(target_os = "ios") {
+        "iPhone"
+    } else {
+        "Android"
+    };
+    request(
+        &mut stream,
+        &json!({"hello":{"token":pair.token,"device":device}}),
+    )?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let hello = reply(&mut reader)?;
+    if hello.get("hello").is_none() {
+        return Err(hello["error"].as_str().unwrap_or("refused").to_owned());
+    }
+    Ok((reader, stream))
+}
+
+fn request(stream: &mut TcpStream, value: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| e.to_string())
+}
+
+fn reply(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
+    let mut line = String::new();
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .ok();
+    let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    reader.get_ref().set_read_timeout(None).ok();
+    if n == 0 {
+        return Err("closed".into());
+    }
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+/// Put `bytes` on the Mac and return its path there.
+pub(crate) fn upload(pair: &Pair, kind: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let (mut reader, mut stream) = dial(pair)?;
+    request(
+        &mut stream,
+        &json!({"blob":{"kind":kind,"len":bytes.len(),"name":name}}),
+    )?;
+    stream.write_all(bytes).map_err(|e| e.to_string())?;
+    let answer = reply(&mut reader)?;
+    match answer["blob"]["path"].as_str() {
+        Some(path) => Ok(path.to_owned()),
+        None => Err(answer["blob"]["error"]
+            .as_str()
+            .unwrap_or("upload refused")
+            .to_owned()),
+    }
+}
+
+/// Upload every locally staged image a frame refers to; true when one was rewritten.
+fn carry_images(pair: &Pair, value: &mut Value) -> Result<bool, String> {
+    match value {
+        Value::Object(map) => {
+            let local = map
+                .get("uri")
+                .and_then(Value::as_str)
+                .and_then(|uri| uri.strip_prefix(INTAKE))
+                .map(str::to_owned);
+            let mut changed = false;
+            if let Some(local) = local {
+                let bytes = std::fs::read(&local).map_err(|e| e.to_string())?;
+                let remote = upload(pair, "image", "", &bytes)?;
+                map.insert("uri".into(), Value::String(format!("{INTAKE}{remote}")));
+                changed = true;
+            }
+            for (_, child) in map.iter_mut() {
+                changed |= carry_images(pair, child)?;
+            }
+            Ok(changed)
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for child in items {
+                changed |= carry_images(pair, child)?;
+            }
+            Ok(changed)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// One frame from the view, as it goes to the Mac.
+fn outbound(pair: &Pair, line: Vec<u8>) -> Vec<u8> {
+    if !line
+        .windows(INTAKE.len())
+        .any(|window| window == INTAKE.as_bytes())
+    {
+        return line;
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(&line) else {
+        return line;
+    };
+    // A failed upload leaves the local reference; the harness refuses that turn's
+    // image and says so in the view.
+    match carry_images(pair, &mut value) {
+        Ok(true) => {
+            let mut out = serde_json::to_vec(&value).unwrap_or(line);
+            if out.last() != Some(&b'\n') {
+                out.push(b'\n');
+            }
+            out
+        }
+        _ => line,
+    }
+}
+
+fn pipe(pair: &Pair, seat: &str, local: UnixStream) -> Result<(), String> {
+    let (mut reader, mut stream) = dial(pair)?;
+    request(&mut stream, &json!({"harness":{"seat":seat}}))?;
+    let opened = reply(&mut reader)?;
+    if let Some(error) = opened["harness"]["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    let mut down = local.try_clone().map_err(|e| e.to_string())?;
+    let closer = (stream.try_clone(), local.try_clone());
+    // Mac → view: bytes as they come, starting with what the reader already holds.
+    let inbound = std::thread::spawn(move || {
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if down.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if let (Ok(stream), Ok(local)) = closer {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = local.shutdown(Shutdown::Both);
+        }
+    });
+    // View → Mac: one frame at a time, so a staged image can be carried first.
+    let mut up = BufReader::new(local);
+    loop {
+        let mut line = Vec::new();
+        match up.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if stream.write_all(&outbound(pair, line)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    let _ = up.get_ref().shutdown(Shutdown::Both);
+    let _ = inbound.join();
+    Ok(())
+}
+
+/// The local socket for one seat. Dropping it stops accepting and removes the file.
+pub(crate) struct Relay {
+    pub(crate) socket: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wake the accept loop so it sees the flag.
+        let _ = UnixStream::connect(&self.socket);
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+impl Relay {
+    /// Listen in `dir` under a short relative name: a simulator's container path is
+    /// longer than a socket address may be, so the app's working directory is `dir`.
+    pub(crate) fn start(pair: Pair, seat: String, dir: &std::path::Path) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("h{}.sock", NEXT.fetch_add(1, Ordering::Relaxed));
+        let bind = if std::env::current_dir().is_ok_and(|cwd| cwd == dir) {
+            PathBuf::from(&name)
+        } else {
+            dir.join(&name)
+        };
+        let _ = std::fs::remove_file(&bind);
+        let listener = UnixListener::bind(&bind)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::Builder::new()
+            .name("bboxy-relay".into())
+            .spawn(move || {
+                for local in listener.incoming() {
+                    if stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Ok(local) = local else { continue };
+                    let (pair, seat) = (pair.clone(), seat.clone());
+                    let _ = std::thread::Builder::new()
+                        .name("bboxy-relay-pipe".into())
+                        .spawn(move || {
+                            // The view reconnects by itself; an error here is its cue.
+                            let _ = pipe(&pair, &seat, local);
+                        });
+                }
+            })?;
+        Ok(Self { socket: bind, stop })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A scripted Mac door: admits, then serves one blob upload or one harness echo
+    /// per connection.
+    fn door(staged: PathBuf) -> (Pair, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = Pair {
+            host: listener.local_addr().unwrap().to_string(),
+            token: "ab".repeat(32),
+            name: "mini".into(),
+        };
+        let handle = std::thread::spawn(move || {
+            // The upload dials while the harness pipe is open: serve both at once.
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let (tx, staged) = (tx.clone(), staged.clone());
+                std::thread::spawn(move || {
+                    let mut out = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    writeln!(out, "{}", json!({"hello":{"host":"mini"}})).unwrap();
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    let ask: Value = serde_json::from_str(&line).unwrap();
+                    if let Some(blob) = ask.get("blob") {
+                        let mut bytes = vec![0u8; blob["len"].as_u64().unwrap() as usize];
+                        reader.read_exact(&mut bytes).unwrap();
+                        std::fs::write(&staged, &bytes).unwrap();
+                        tx.send(format!("blob {}", blob["kind"].as_str().unwrap()))
+                            .unwrap();
+                        writeln!(out, "{}", json!({"blob":{"path":staged}})).unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({"harness":{"seat":ask["harness"]["seat"]}})
+                        )
+                        .unwrap();
+                        // The seat's socket: greet, then record the turn the view sends.
+                        out.write_all(b"{\"v\":1}\n").unwrap();
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        tx.send(line.trim().to_owned()).unwrap();
+                    }
+                });
+            }
+            // The blob is staged before the turn that names it goes on.
+            vec![rx.recv().unwrap(), rx.recv().unwrap()]
+        });
+        (pair, handle)
+    }
+
+    #[test]
+    fn a_view_reaches_the_seat_and_a_staged_image_arrives_as_the_mac_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_image = dir.path().join("01HZX");
+        std::fs::write(&local_image, b"\x89PNG\r\n\x1a\npixels").unwrap();
+        let staged = dir.path().join("on-the-mac");
+        let (pair, door) = door(staged.clone());
+        let relay = Relay::start(pair, "seat-1".into(), dir.path()).unwrap();
+
+        let view = UnixStream::connect(&relay.socket).unwrap();
+        let mut hello = String::new();
+        let mut reader = BufReader::new(view.try_clone().unwrap());
+        reader.read_line(&mut hello).unwrap();
+        assert_eq!(
+            hello, "{\"v\":1}\n",
+            "the seat's bytes reach the view as sent"
+        );
+
+        let turn = json!({"op":{"blocks":[
+            {"text":"look"},
+            {"uri":format!("{INTAKE}{}", local_image.display()),"mime":"image/png",
+             "blob":{"sha256":"s","len":14,"mime":"image/png"}}]}});
+        let mut view = view;
+        writeln!(view, "{turn}").unwrap();
+
+        let seen = door.join().unwrap();
+        assert_eq!(seen[0], "blob image");
+        let sent: Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            sent["op"]["blocks"][1]["uri"],
+            format!("{INTAKE}{}", staged.display()),
+            "the reference names the Mac's file"
+        );
+        assert_eq!(
+            sent["op"]["blocks"][1]["blob"]["len"], 14,
+            "the digest is untouched"
+        );
+        assert_eq!(sent["op"]["blocks"][0]["text"], "look");
+        assert_eq!(std::fs::read(staged).unwrap(), b"\x89PNG\r\n\x1a\npixels");
+    }
+
+    #[test]
+    fn frames_without_a_staged_image_pass_byte_for_byte() {
+        let pair = Pair {
+            host: "127.0.0.1:1".into(),
+            token: "ab".repeat(32),
+            name: "mini".into(),
+        };
+        let line = b"{ \"op\" : {\"text\":\"hi\"} }\n".to_vec();
+        assert_eq!(outbound(&pair, line.clone()), line);
+        // An upload that cannot happen leaves the frame as the view wrote it.
+        let staged = format!("{{\"uri\":\"{INTAKE}/nowhere/x\"}}\n").into_bytes();
+        assert_eq!(outbound(&pair, staged.clone()), staged);
+    }
+}

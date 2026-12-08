@@ -88,6 +88,8 @@ pub(crate) enum Incoming {
     Status(String),
     Questions(Vec<Value>),
     Seats(Vec<Value>),
+    /// The Mac's usage sample: AI tool limits and machine load.
+    Usage(Value),
     Steered {
         seat: String,
         error: Option<String>,
@@ -175,6 +177,7 @@ fn session(
     )?;
     write(&mut stream, json!({"questions":{}}))?;
     write(&mut stream, json!({"seats":{}}))?;
+    write(&mut stream, json!({"usage":{}}))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
@@ -238,6 +241,8 @@ fn dispatch(
         say(Incoming::Questions(items.clone()))
     } else if let Some(rows) = value.get("seats").and_then(Value::as_array) {
         say(Incoming::Seats(rows.clone()))
+    } else if let Some(usage) = value.get("usage") {
+        say(Incoming::Usage(usage.clone()))
     } else if value.get("changed").is_some() {
         write(stream, json!({"questions":{}}))?;
         true
@@ -347,6 +352,7 @@ mod tests {
             assert_eq!(hello["hello"]["token"], "cd".repeat(32));
             assert!(next().get("questions").is_some());
             assert!(next().get("seats").is_some());
+            assert!(next().get("usage").is_some());
             for reply in [
                 json!({"hello":{"host":"mini"}}),
                 json!({"questions":[{"item":"q"}]}),
