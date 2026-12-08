@@ -23,7 +23,7 @@ use bbt_ui_model::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 
 use crate::link::{Incoming, Outgoing, op_id};
 
@@ -509,6 +509,7 @@ pub(crate) struct Inbox {
     panels: [bool; 2],
     /// The list's width at the last layout; swarm cards are laid out for it.
     width: std::cell::Cell<f32>,
+    metrics: Metrics,
     /// Answers sent but not yet acknowledged, by operation ID → item.
     pending: HashMap<String, String>,
     answers: HashMap<String, Value>,
@@ -665,41 +666,59 @@ impl Frame {
     }
 }
 
-struct Metrics;
+// Adapted from bboxy450-term's desktop scene Metrics (crates/bboxy450-term/src/scene.rs).
+// https://github.com/bboxy450/bboxy450-term/blob/main/ATTRIBUTION.md
+type FontKey = (u32, u16, bool, bool, u32);
+
+#[derive(Default)]
+struct Metrics(RefCell<HashMap<FontKey, HashMap<String, text::TextMetrics>>>);
+
+impl Metrics {
+    fn measure(&self, label: &str, style: &MeasureStyle) -> Option<text::TextMetrics> {
+        let key = (
+            style.size.to_bits(),
+            style.weight,
+            style.mono,
+            style.italic,
+            style.tracking_em.to_bits(),
+        );
+        let font = TextStyle {
+            scale: TypeScale::Custom(style.size),
+            weight: style.weight,
+            mono: style.mono,
+            italic: style.italic,
+            tracking_em: style.tracking_em,
+            ..Default::default()
+        };
+        // Keep long or frequently changing labels from growing the cache indefinitely.
+        if label.len() > 1024 {
+            return text::measure(label, font, None).ok();
+        }
+        let mut cache = self.0.borrow_mut();
+        let labels = cache.entry(key).or_default();
+        if let Some(metrics) = labels.get(label) {
+            return Some(*metrics);
+        }
+        let metrics = text::measure(label, font, None).ok()?;
+        if labels.len() >= 4096 {
+            labels.clear();
+        }
+        labels.insert(label.to_owned(), metrics);
+        Some(metrics)
+    }
+}
+
 impl c::Measure for Metrics {
     fn font_metrics(&self, style: &MeasureStyle) -> [f32; 2] {
-        let m = text::measure(
-            "Hg",
-            TextStyle {
-                scale: TypeScale::Custom(style.size),
-                weight: style.weight,
-                mono: style.mono,
-                italic: style.italic,
-                tracking_em: style.tracking_em,
-                ..Default::default()
-            },
-            None,
-        )
-        .expect("native font");
+        let m = self.measure("Hg", style).expect("native font");
         [m.ascent, m.descent]
     }
 }
+
 impl TextMeasure for Metrics {
     fn width(&self, label: &str, style: &MeasureStyle) -> f32 {
-        text::measure(
-            label,
-            TextStyle {
-                scale: TypeScale::Custom(style.size),
-                weight: style.weight,
-                mono: style.mono,
-                italic: style.italic,
-                tracking_em: style.tracking_em,
-                ..Default::default()
-            },
-            None,
-        )
-        .map_or_else(
-            |_| label.chars().count() as f32 * style.size * 0.55,
+        self.measure(label, style).map_or_else(
+            || label.chars().count() as f32 * style.size * 0.55,
             |m| m.advance,
         )
     }
@@ -751,6 +770,7 @@ impl Inbox {
             board: None,
             panels: [true, true],
             width: std::cell::Cell::new(350.),
+            metrics: Metrics::default(),
             pending: HashMap::new(),
             answers: HashMap::new(),
             drafts: HashMap::new(),
@@ -839,7 +859,7 @@ impl Inbox {
                 shadows: Vec::new(),
             }
             .element(ctx)
-            .layout(bounds, ctx, &Metrics)
+            .layout(bounds, ctx, &self.metrics)
             .ok()
         };
         // The breakdown is drawn for a fixed width: lay the card out once to learn
@@ -909,7 +929,7 @@ impl Inbox {
                 new_seat_key: false,
                 shadows: Vec::new(),
             };
-            let layout = card.element(ctx).layout(bounds, ctx, &Metrics).ok()?;
+            let layout = card.element(ctx).layout(bounds, ctx, &self.metrics).ok()?;
             Some(Card::Swarm {
                 id: swarm,
                 name,
@@ -929,7 +949,7 @@ impl Inbox {
                 );
                 row.direction = Axis::Row;
                 row.align = c::Alignment::Center;
-                c::Element::Box(row).layout(bounds, ctx, &Metrics).ok()
+                c::Element::Box(row).layout(bounds, ctx, &self.metrics).ok()
             })
             .flatten()
             .map(Card::NewSwarm);
@@ -1098,7 +1118,7 @@ impl Inbox {
                     framed: false,
                     entries,
                 };
-                items.push(dock.content(ctx, &Metrics).into());
+                items.push(dock.content(ctx, &self.metrics).into());
             }
             if chat {
                 let mut row = c::Box::new(
@@ -1132,7 +1152,11 @@ impl Inbox {
         });
         let body_w = Accordion::body_size(ctx, [width, 0.], open)[0];
         let body_h = match &body {
-            Some(body) => body.layout(Rect::new(0., 0., body_w, 0.), ctx, &Metrics).ok()?.rect.h,
+            Some(body) => body
+                .layout(Rect::new(0., 0., body_w, 0.), ctx, &self.metrics)
+                .ok()?
+                .rect
+                .h,
             None => 0.,
         };
         let (key, title, color) = if chat {
@@ -1149,7 +1173,7 @@ impl Inbox {
             open,
         }
         .element(ctx, [width, Accordion::chrome_height(ctx, open) + body_h], body)
-        .layout(Rect::new(0., 0., width, 0.), ctx, &Metrics)
+        .layout(Rect::new(0., 0., width, 0.), ctx, &self.metrics)
         .ok()
     }
 
@@ -1693,7 +1717,7 @@ impl Inbox {
         };
         let mut y = safe.y + 8.;
         if let Some((head, head_color)) = head {
-            label(
+            self.label(
                 &mut draw,
                 Rect::new(x + 2., y - 2., width, 20.),
                 head,
@@ -1724,7 +1748,7 @@ impl Inbox {
                 (send, "Send", choice),
             ] {
                 draw.rect(bounds, 8., fill);
-                label(
+                self.label(
                     &mut draw,
                     Rect::new(
                         bounds.x + 12.,
@@ -1742,8 +1766,13 @@ impl Inbox {
             y += CONTROL + GAP;
         }
         let clip = Rect::new(x, y, width, (safe.bottom() - y - 8.).max(0.));
-        let total: f32 = self.cards().map(|c| c.height() + GAP).sum();
-        let max_scroll = (total - GAP - clip.h).max(self.focus.map_or(0., |index| self.top(index)));
+        // The same geometry sets the scroll range, paint and hit targets.
+        let cards: Vec<_> = self.cards().collect();
+        let total: f32 = cards.iter().map(|c| c.height() + GAP).sum();
+        let focus_top = self.focus.map_or(0., |index| {
+            cards.iter().take(index).map(|c| c.height() + GAP).sum()
+        });
+        let max_scroll = (total - GAP - clip.h).max(focus_top);
         let scroll = self.scroll.clamp(0., max_scroll);
         if clip.w <= 0. || clip.h <= 0. {
             return Frame {
@@ -1757,11 +1786,14 @@ impl Inbox {
         }
         draw.clip(clip, [0.; 4]);
         let mut next_top = y - scroll;
-        for (index, card) in self.cards().enumerate() {
+        for (index, card) in cards.into_iter().enumerate() {
             let top = next_top;
             let height = card.height();
             next_top += height + GAP;
-            if top + height <= clip.y || top >= clip.bottom() {
+            if top >= clip.bottom() {
+                break;
+            }
+            if top + height <= clip.y {
                 continue;
             }
             if let Card::Machine { peer, layout } = &card {
@@ -1871,13 +1903,13 @@ impl Inbox {
                     continue;
                 }
             };
-            label(&mut draw, inner, question.who(), 19., 700, ctx.fg());
+            self.label(&mut draw, inner, question.who(), 19., 700, ctx.fg());
             let meta = [question.role.as_str(), question.node.as_str()]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("  ·  ");
-            label(
+            self.label(
                 &mut draw,
                 Rect::new(inner.x, top + 36., inner.w, 20.),
                 &meta,
@@ -1885,7 +1917,7 @@ impl Inbox {
                 500,
                 ctx.muted(),
             );
-            label(
+            self.label(
                 &mut draw,
                 Rect::new(inner.x, top + 64., inner.w, 25.),
                 &question.message,
@@ -1900,7 +1932,7 @@ impl Inbox {
                     Value::String(s) if s.starts_with("not applied") => s.as_str(),
                     _ => "answered",
                 };
-                label(&mut draw, bar, note, 14., 650, status);
+                self.label(&mut draw, bar, note, 14., 650, status);
                 continue;
             }
             let mut buttons = Vec::new();
@@ -1933,7 +1965,7 @@ impl Inbox {
                     buttons.push(("Send".into(), Action::Submit(index)));
                 }
                 Form::Desktop => {
-                    label(
+                    self.label(
                         &mut draw,
                         bar,
                         "Answer on the desktop",
@@ -1959,7 +1991,9 @@ impl Inbox {
                     .collect(),
             );
             row.gap = 8.;
-            for (bounds, (title, action)) in solve_box(&row, bar, &Metrics).into_iter().zip(buttons)
+            for (bounds, (title, action)) in solve_box(&row, bar, &self.metrics)
+                .into_iter()
+                .zip(buttons)
             {
                 let fill = if matches!(action, Action::Edit(i) if self.focus == Some(i)) {
                     palette.focus
@@ -1967,7 +2001,7 @@ impl Inbox {
                     choice
                 };
                 draw.rect(bounds, 8., fill);
-                label(
+                self.label(
                     &mut draw,
                     Rect::new(
                         bounds.x + 12.,
@@ -2006,7 +2040,7 @@ impl Inbox {
             body,
         );
         draw.rect(panel, 16., surface);
-        label(
+        self.label(
             &mut draw,
             Rect::new(panel.x + 18., panel.y + 15., panel.w - 36., 20.),
             &title,
@@ -2032,7 +2066,7 @@ impl Inbox {
                 choice_line(self.dark),
             );
             let last = index == count;
-            label(
+            self.label(
                 &mut draw,
                 Rect::new(panel.x + 18., y + 14., panel.w - 36., 22.),
                 &choice.title,
@@ -2048,7 +2082,7 @@ impl Inbox {
             );
             if !choice.note.is_empty() {
                 let wide = choice.note.chars().count() as f32 * 7.4;
-                label(
+                self.label(
                     &mut draw,
                     Rect::new(panel.right() - 18. - wide, y + 17., wide, 18.),
                     &choice.note,
@@ -2077,54 +2111,62 @@ impl Inbox {
             bar: above,
         }
     }
+
+    fn label(
+        &self,
+        draw: &mut DrawList,
+        bounds: Rect,
+        text: &str,
+        size: f32,
+        weight: u16,
+        color: Color,
+    ) {
+        let style = TextStyle {
+            scale: TypeScale::Custom(size),
+            weight,
+            ..Default::default()
+        };
+        let row = Box_ {
+            gap: 0.,
+            ..Box_::new(
+                Axis::Row,
+                Density::Comfortable,
+                vec![
+                    (
+                        Size::Text,
+                        Child {
+                            text: Some((
+                                text.to_owned(),
+                                MeasureStyle {
+                                    size,
+                                    weight,
+                                    mono: style.mono,
+                                    italic: style.italic,
+                                    tracking_em: style.tracking_em,
+                                },
+                            )),
+                            cross: None,
+                        },
+                    ),
+                    (Size::Fixed(2.), Child::default()),
+                ],
+            )
+        };
+        let measured = solve_box(&row, bounds, &self.metrics)[0];
+        if measured.w > 0. {
+            draw.text(
+                Rect::new(measured.x, measured.y, measured.w + 2., measured.h),
+                text,
+                style,
+                color,
+            );
+        }
+    }
 }
 
 /// The hairline between sheet rows.
 fn choice_line(dark: bool) -> Color {
     Color::hex(if dark { "#26303f" } else { "#e3e6ec" })
-}
-
-fn label(draw: &mut DrawList, bounds: Rect, text: &str, size: f32, weight: u16, color: Color) {
-    let style = TextStyle {
-        scale: TypeScale::Custom(size),
-        weight,
-        ..Default::default()
-    };
-    let row = Box_ {
-        gap: 0.,
-        ..Box_::new(
-            Axis::Row,
-            Density::Comfortable,
-            vec![
-                (
-                    Size::Text,
-                    Child {
-                        text: Some((
-                            text.to_owned(),
-                            MeasureStyle {
-                                size,
-                                weight,
-                                mono: style.mono,
-                                italic: style.italic,
-                                tracking_em: style.tracking_em,
-                            },
-                        )),
-                        cross: None,
-                    },
-                ),
-                (Size::Fixed(2.), Child::default()),
-            ],
-        )
-    };
-    let measured = solve_box(&row, bounds, &Metrics)[0];
-    if measured.w > 0. {
-        draw.text(
-            Rect::new(measured.x, measured.y, measured.w + 2., measured.h),
-            text,
-            style,
-            color,
-        );
-    }
 }
 
 fn shift_rect(r: &mut Rect, at: [f32; 2]) {
