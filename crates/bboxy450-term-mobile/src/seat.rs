@@ -24,10 +24,7 @@ use bboxy450_harness::frontends::gui::{
 use bboxy450_harness::protocol::Op;
 use bbt_render::chrome::icons::Image;
 use bbt_ui::{self as ui, modules::composer};
-use bbt_ui_model::{
-    draw::{DrawList, Prim},
-    layout::Rect,
-};
+use bbt_ui_model::{draw::DrawList, layout::Rect};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -37,8 +34,6 @@ pub(crate) enum Input {
     /// The bridge has events, or an animation frame is due.
     Wake,
     Insert(String),
-    /// Dictation in progress: replaces the previous partial text.
-    Preedit(String),
     Commit(String),
     Backspace,
     Enter,
@@ -186,9 +181,6 @@ fn run(
                 Input::Size(next) => size = next,
                 Input::Dark(next) => dark = next,
                 Input::Insert(text) => view.edit(ui::text_edit::Command::Insert(text)),
-                Input::Preedit(text) => {
-                    view.edit(ui::text_edit::Command::Preedit { text, caret: None })
-                }
                 Input::Commit(text) => view.edit(ui::text_edit::Command::Commit(text)),
                 Input::Backspace => view.edit(ui::text_edit::Command::Delete { backwards: true }),
                 Input::Enter => {
@@ -277,61 +269,5 @@ fn run(
             size,
         });
         wake();
-    }
-}
-
-fn shift_rect(r: &mut Rect, at: [f32; 2]) {
-    r.x += at[0];
-    r.y += at[1];
-}
-
-/// Move a frame's primitives to where the app places the view.
-pub(crate) fn shift_list(list: &DrawList, at: [f32; 2], into: &mut DrawList) {
-    fn shift(p: &mut Prim, at: [f32; 2]) {
-        match p {
-            Prim::Path { origin, .. } | Prim::PathShadow { origin, .. } => {
-                origin[0] += at[0];
-                origin[1] += at[1];
-            }
-            Prim::Text {
-                origin, baseline, ..
-            }
-            | Prim::TextShadow {
-                origin, baseline, ..
-            } => {
-                origin[0] += at[0];
-                origin[1] += at[1];
-                if let Some(y) = baseline {
-                    *y += at[1];
-                }
-            }
-            Prim::Rect { rect, .. }
-            | Prim::Gloss { rect, .. }
-            | Prim::Icon { rect, .. }
-            | Prim::Image { rect, .. }
-            | Prim::Clip { rect, .. } => shift_rect(rect, at),
-            Prim::Hairline { from, to, .. } => {
-                for p in [from, to] {
-                    p[0] += at[0];
-                    p[1] += at[1];
-                }
-            }
-            Prim::Group {
-                primitives, mask, ..
-            } => {
-                for p in primitives {
-                    shift(p, at);
-                }
-                if let Some(mask) = mask {
-                    *mask = mask.translated(at);
-                }
-            }
-            Prim::Unclip => {}
-        }
-    }
-    for p in &list.primitives {
-        let mut p = p.clone();
-        shift(&mut p, at);
-        into.primitives.push(p);
     }
 }

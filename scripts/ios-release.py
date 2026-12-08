@@ -69,7 +69,7 @@ def archive():
        ROOT / f"target/{TARGET}/release/libbboxy450_term_mobile.a",
        *[x for fw in ("UIKit", "Foundation", "Metal", "QuartzCore", "CoreGraphics", "CoreText",
                       "CoreFoundation", "IOSurface", "Security",
-                      "ImageIO", "Speech", "AVFoundation", "PhotosUI", "UniformTypeIdentifiers") for x in ("-framework", fw)],
+                      "ImageIO", "AVFoundation", "PhotosUI", "UniformTypeIdentifiers") for x in ("-framework", fw)],
        "-o", app / NAME)
 
     partial = OUT / "assets-partial.plist"

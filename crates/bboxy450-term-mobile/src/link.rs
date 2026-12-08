@@ -82,6 +82,8 @@ pub(crate) enum Outgoing {
         seat: String,
         text: String,
     },
+    /// A swarm-control request (`spawn`, `role`, `close`, `archive`) carrying its `op_id`.
+    Control(Value),
 }
 
 pub(crate) enum Incoming {
@@ -90,11 +92,18 @@ pub(crate) enum Incoming {
     Seats(Vec<Value>),
     /// The Mac's usage sample: AI tool limits and machine load.
     Usage(Value),
+    /// A steering message was delivered, or refused with `error`.
     Steered {
-        seat: String,
         error: Option<String>,
     },
     Answered {
+        op_id: String,
+        error: Option<String>,
+    },
+    /// What this Mac can spawn: harnesses with their roles, and folders in use.
+    Catalog(Value),
+    /// A swarm-control request finished, or was refused with `error`.
+    Done {
         op_id: String,
         error: Option<String>,
     },
@@ -178,6 +187,7 @@ fn session(
     write(&mut stream, json!({"questions":{}}))?;
     write(&mut stream, json!({"seats":{}}))?;
     write(&mut stream, json!({"usage":{}}))?;
+    write(&mut stream, json!({"catalog":{}}))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
@@ -199,6 +209,7 @@ fn session(
                 Ok(Outgoing::Steer { seat, text }) => {
                     write(&mut stream, json!({"steer":{"seat":seat,"text":text}}))?
                 }
+                Ok(Outgoing::Control(request)) => write(&mut stream, request)?,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -234,7 +245,13 @@ fn dispatch(
 ) -> Result<bool, String> {
     let text = |v: &Value| v.as_str().map(str::to_owned);
     let alive = if let Some(error) = value.get("error") {
-        return Err(text(error).unwrap_or_else(|| error.to_string()));
+        let error = text(error).unwrap_or_else(|| error.to_string());
+        // Only a refused pairing ends the session. An older Mac answers a request it
+        // does not know with an error; the rest of the link keeps working.
+        if error.contains("not paired") {
+            return Err(error);
+        }
+        true
     } else if value.get("hello").is_some() {
         say(Incoming::Status(format!("Connected to {}", pair.name)))
     } else if let Some(items) = value.get("questions").and_then(Value::as_array) {
@@ -243,12 +260,18 @@ fn dispatch(
         say(Incoming::Seats(rows.clone()))
     } else if let Some(usage) = value.get("usage") {
         say(Incoming::Usage(usage.clone()))
+    } else if let Some(catalog) = value.get("catalog") {
+        say(Incoming::Catalog(catalog.clone()))
+    } else if let Some(done) = value.get("done") {
+        say(Incoming::Done {
+            op_id: done.get("op_id").and_then(text).unwrap_or_default(),
+            error: done.get("error").and_then(text),
+        })
     } else if value.get("changed").is_some() {
         write(stream, json!({"questions":{}}))?;
         true
     } else if let Some(steer) = value.get("steer") {
         say(Incoming::Steered {
-            seat: steer.get("seat").and_then(text).unwrap_or_default(),
             error: steer.get("error").and_then(text),
         })
     } else if let Some(answer) = value.get("answer") {
@@ -353,9 +376,11 @@ mod tests {
             assert!(next().get("questions").is_some());
             assert!(next().get("seats").is_some());
             assert!(next().get("usage").is_some());
+            assert!(next().get("catalog").is_some());
             for reply in [
                 json!({"hello":{"host":"mini"}}),
                 json!({"questions":[{"item":"q"}]}),
+                json!({"catalog":{"harnesses":[{"kind":"codex"}],"folders":["/tmp"]}}),
                 json!({"seats":[{"id":"s","name":"atlas"}]}),
             ] {
                 writeln!(out, "{reply}").unwrap();
@@ -365,6 +390,15 @@ mod tests {
             writeln!(out, "{}", json!({"steer":{"seat":"s","message":"m"}})).unwrap();
             writeln!(out, "{}", json!({"changed":{}})).unwrap();
             assert!(next().get("questions").is_some(), "a change pages again");
+            // A control request goes out as written and its refusal comes back by op_id.
+            let close = next();
+            assert_eq!(close["close"]["seat"], "s");
+            writeln!(
+                out,
+                "{}",
+                json!({"done":{"op_id":close["close"]["op_id"],"error":"no window"}})
+            )
+            .unwrap();
         });
         let link = Link::start(
             Pair {
@@ -375,7 +409,7 @@ mod tests {
             || {},
         );
         let mut seen = Vec::new();
-        while seen.len() < 4 {
+        while seen.len() < 6 {
             match link.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 Incoming::Status(s) if s.starts_with("Connected") => seen.push("connected"),
                 Incoming::Questions(q) if q.len() == 1 => seen.push("questions"),
@@ -387,11 +421,31 @@ mod tests {
                         text: "summarise".into(),
                     });
                 }
-                Incoming::Steered { seat, error: None } if seat == "s" => seen.push("steered"),
+                Incoming::Steered { error: None } => {
+                    seen.push("steered");
+                    link.send(Outgoing::Control(
+                        json!({"close":{"seat":"s","op_id":"OP"}}),
+                    ));
+                }
+                Incoming::Catalog(c) if c["folders"][0] == "/tmp" => seen.push("catalog"),
+                Incoming::Done { op_id, error } if op_id == "OP" => {
+                    assert_eq!(error.as_deref(), Some("no window"));
+                    seen.push("done");
+                }
                 _ => {}
             }
         }
         door.join().unwrap();
-        assert_eq!(seen, ["connected", "questions", "seats", "steered"]);
+        assert_eq!(
+            seen,
+            [
+                "connected",
+                "questions",
+                "catalog",
+                "seats",
+                "steered",
+                "done"
+            ]
+        );
     }
 }

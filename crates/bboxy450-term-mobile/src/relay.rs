@@ -61,11 +61,12 @@ fn request(stream: &mut TcpStream, value: &Value) -> Result<(), String> {
 }
 
 fn reply(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
+    reply_within(reader, Duration::from_secs(20))
+}
+
+fn reply_within(reader: &mut BufReader<TcpStream>, wait: Duration) -> Result<Value, String> {
     let mut line = String::new();
-    reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .ok();
+    reader.get_ref().set_read_timeout(Some(wait)).ok();
     let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
     reader.get_ref().set_read_timeout(None).ok();
     if n == 0 {
@@ -88,6 +89,36 @@ pub(crate) fn upload(pair: &Pair, kind: &str, name: &str, bytes: &[u8]) -> Resul
         None => Err(answer["blob"]["error"]
             .as_str()
             .unwrap_or("upload refused")
+            .to_owned()),
+    }
+}
+
+/// What was said in a recording (16 kHz mono 16-bit WAV): the Mac runs whisper.cpp on it.
+pub(crate) fn transcribe(pair: &Pair, wav: &[u8]) -> Result<String, String> {
+    let (mut reader, mut stream) = dial(pair)?;
+    request(
+        &mut stream,
+        &json!({"blob":{"kind":"file","len":wav.len(),"name":"voice.wav"}}),
+    )?;
+    stream.write_all(wav).map_err(|e| e.to_string())?;
+    let staged = reply(&mut reader)?;
+    let Some(path) = staged["blob"]["path"].as_str() else {
+        return Err(staged["blob"]["error"]
+            .as_str()
+            .unwrap_or("upload refused")
+            .to_owned());
+    };
+    request(&mut stream, &json!({"transcribe":{"path":path}}))?;
+    // The first recording after a restart waits for the model to load.
+    let answer = reply_within(&mut reader, Duration::from_secs(300))?;
+    match answer["transcribed"]["text"].as_str() {
+        Some(text) => Ok(text.to_owned()),
+        None if answer.get("transcribed").is_none() => {
+            Err("update bboxy on the Mac to use voice".into())
+        }
+        None => Err(answer["transcribed"]["error"]
+            .as_str()
+            .unwrap_or("not transcribed")
             .to_owned()),
     }
 }
@@ -356,5 +387,47 @@ mod tests {
         // An upload that cannot happen leaves the frame as the view wrote it.
         let staged = format!("{{\"uri\":\"{INTAKE}/nowhere/x\"}}\n").into_bytes();
         assert_eq!(outbound(&pair, staged.clone()), staged);
+    }
+
+    #[test]
+    fn a_recording_is_uploaded_then_transcribed_on_one_connection() {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let door = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("hello"));
+            writeln!(out, "{}", json!({"hello":{"host":"mini"}})).unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let ask: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(ask["blob"]["kind"], "file");
+            assert_eq!(ask["blob"]["name"], "voice.wav");
+            let mut bytes = vec![0u8; ask["blob"]["len"].as_u64().unwrap() as usize];
+            reader.read_exact(&mut bytes).unwrap();
+            writeln!(
+                out,
+                "{}",
+                json!({"blob":{"path":"/run/phone/files/01-voice.wav"}})
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let ask: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(ask["transcribe"]["path"], "/run/phone/files/01-voice.wav");
+            writeln!(out, "{}", json!({"transcribed":{"text":"land it"}})).unwrap();
+            bytes
+        });
+        let pair = Pair {
+            host,
+            token: "ab".repeat(32),
+            name: "mini".into(),
+        };
+        assert_eq!(transcribe(&pair, b"RIFFwave").unwrap(), "land it");
+        assert_eq!(door.join().unwrap(), b"RIFFwave");
     }
 }

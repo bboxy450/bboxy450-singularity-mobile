@@ -43,9 +43,7 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
         </dict>
     </array>
     <key>NSMicrophoneUsageDescription</key>
-    <string>bboxy listens while you hold a voice note for a seat, and turns it into the message text.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>bboxy turns your voice note into the message text you send to a seat.</string>
+    <string>bboxy records what you say and sends it to your own Mac, which turns it into text for the message you are writing.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>bboxy connects to your Mac over Tailscale to show your seats and send them messages.</string>
     <key>UIApplicationSceneManifest</key>

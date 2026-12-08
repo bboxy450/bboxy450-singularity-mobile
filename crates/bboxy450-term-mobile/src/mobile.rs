@@ -36,9 +36,11 @@ static PAIR_URL: Mutex<Option<String>> = Mutex::new(None);
 enum Native {
     Png(Vec<u8>),
     File(String, Vec<u8>),
-    /// Dictated text so far, and whether the recogniser has finished.
-    Voice(String, bool),
-    /// Dictation stopped; `Some` says why it could not run.
+    /// A finished recording: 16 kHz mono 16-bit WAV for the Mac to transcribe.
+    VoiceWav(Vec<u8>),
+    /// What the Mac heard in the recording.
+    Voice(String),
+    /// Recording or transcription stopped; `Some` says why it could not run.
     VoiceEnded(Option<String>),
     Keyboard(f32),
 }
@@ -124,12 +126,9 @@ mod shell {
         native(Native::File(name, unsafe { bytes(data, len) }));
     }
     #[unsafe(no_mangle)]
-    pub extern "C" fn bboxy450_ios_voice_text(text: *const c_char, done: bool) {
-        // SAFETY: main.m passes a UTF8String.
-        native(Native::Voice(
-            unsafe { string(text) }.unwrap_or_default(),
-            done,
-        ));
+    pub extern "C" fn bboxy450_ios_voice_wav(data: *const u8, len: usize) {
+        // SAFETY: main.m passes an NSData's bytes and length.
+        native(Native::VoiceWav(unsafe { bytes(data, len) }));
     }
     #[unsafe(no_mangle)]
     pub extern "C" fn bboxy450_ios_voice_ended(error: *const c_char) {
@@ -431,6 +430,8 @@ struct Gesture {
     dragging: bool,
     /// Decided at the first eight points of travel: sideways steps between seats.
     sideways: bool,
+    /// When the finger went down: a still press of 450 ms is a long press.
+    started: std::time::Instant,
 }
 
 struct App {
@@ -487,6 +488,66 @@ fn bar_label(
         },
         color,
     );
+}
+
+use bbt_ui_model::draw::PathCommand::{Cubic, Line, Move};
+
+/// A paperclip in a 24-unit box: attach a photo or a file.
+const PAPERCLIP: &[bbt_ui_model::draw::PathCommand] = &[
+    Move([16., 7.5]),
+    Line([16., 16.5]),
+    Cubic([[16., 18.71], [14.21, 20.5], [12., 20.5]]),
+    Cubic([[9.79, 20.5], [8., 18.71], [8., 16.5]]),
+    Line([8., 6.]),
+    Cubic([[8., 4.62], [9.12, 3.5], [10.5, 3.5]]),
+    Cubic([[11.88, 3.5], [13., 4.62], [13., 6.]]),
+    Line([13., 16.]),
+    Cubic([[13., 16.69], [12.44, 17.25], [11.75, 17.25]]),
+    Cubic([[11.06, 17.25], [10.5, 16.69], [10.5, 16.]]),
+    Line([10.5, 8.]),
+];
+
+/// A microphone in a 24-unit box: dictate into the draft.
+const MICROPHONE: &[bbt_ui_model::draw::PathCommand] = &[
+    // capsule
+    Move([9., 6.]),
+    Cubic([[9., 4.34], [10.34, 3.], [12., 3.]]),
+    Cubic([[13.66, 3.], [15., 4.34], [15., 6.]]),
+    Line([15., 11.5]),
+    Cubic([[15., 13.16], [13.66, 14.5], [12., 14.5]]),
+    Cubic([[10.34, 14.5], [9., 13.16], [9., 11.5]]),
+    Line([9., 6.]),
+    // cradle
+    Move([5.5, 11.]),
+    Cubic([[5.5, 14.87], [8.41, 18.], [12., 18.]]),
+    Cubic([[15.59, 18.], [18.5, 14.87], [18.5, 11.]]),
+    // stand
+    Move([12., 18.]),
+    Line([12., 21.]),
+    Move([8.5, 21.]),
+    Line([15.5, 21.]),
+];
+
+/// Stroke a 24-unit icon into a 24-point box whose top-left is `at`.
+fn bar_icon(
+    draw: &mut DrawList,
+    at: [f32; 2],
+    icon: &[bbt_ui_model::draw::PathCommand],
+    color: bbt_ui_model::draw::Color,
+) {
+    draw.push(bbt_ui_model::draw::Prim::Path {
+        origin: at,
+        scale: 1.,
+        points: icon.into(),
+        stroke: bbt_ui_model::draw::PathStroke {
+            width: 1.8,
+            cap: bbt_ui_model::draw::LineCap::Round,
+            join: bbt_ui_model::draw::LineJoin::Round,
+            ..Default::default()
+        },
+        color,
+        fill: None,
+    });
 }
 
 impl App {
@@ -572,12 +633,10 @@ impl App {
         if let Some(line) = line {
             bar_label(&mut list, [x, top + 27.], &line, 10., 500, ctx.muted());
         }
-        bar_label(
+        bar_icon(
             &mut list,
-            [attach.x + 14., top + 6.],
-            "+",
-            22.,
-            500,
+            [attach.x + 10., top + 8.],
+            PAPERCLIP,
             palette.accent,
         );
         if self.recording {
@@ -595,12 +654,10 @@ impl App {
                 bbt_ui_model::draw::Color::hex("#ffffff"),
             );
         } else {
-            bar_label(
+            bar_icon(
                 &mut list,
-                [mic.x + 12., top + 11.],
-                "Mic",
-                14.,
-                700,
+                [mic.x + 19., top + 8.],
+                MICROPHONE,
                 palette.accent,
             );
         }
@@ -615,10 +672,10 @@ impl App {
         // Paint a frame only at the size it was laid out for; the next one follows.
         if (seat.shot.size[0] - view.w).abs() < 1. {
             list.clip(view, [0.; 4]);
-            seat::shift_list(&seat.shot.list, [view.x, view.y], &mut list);
+            crate::inbox::shift_list(&seat.shot.list, [view.x, view.y], &mut list);
             list.unclip();
             over.clip(view, [0.; 4]);
-            seat::shift_list(&seat.shot.over, [view.x, view.y], &mut over);
+            crate::inbox::shift_list(&seat.shot.over, [view.x, view.y], &mut over);
             over.unclip();
         }
         Some(SeatScreen {
@@ -646,6 +703,7 @@ impl App {
                 scroll: 0.,
                 dragging: false,
                 sideways: false,
+                started: std::time::Instant::now(),
             });
         }
         let Some(gesture) = &mut self.gesture else {
@@ -733,13 +791,35 @@ impl App {
                         seat.send(seat::Input::File(name, bytes));
                     }
                 }
-                Native::Voice(text, done) => {
-                    if let Some(seat) = &self.seat {
-                        seat.send(if done {
-                            seat::Input::Commit(text)
-                        } else {
-                            seat::Input::Preedit(text)
+                Native::VoiceWav(wav) => {
+                    self.recording = false;
+                    let Some(pair) = self.pair.clone() else {
+                        continue;
+                    };
+                    // A WAV header alone is 44 bytes: nothing was recorded.
+                    if wav.len() <= 44 {
+                        self.notice = Some("Nothing was recorded".into());
+                        continue;
+                    }
+                    self.notice = Some("Transcribing on your Mac…".into());
+                    let spawned = std::thread::Builder::new()
+                        .name("bboxy-voice".into())
+                        .spawn(move || {
+                            native(match crate::relay::transcribe(&pair, &wav) {
+                                Ok(text) => Native::Voice(text),
+                                Err(error) => Native::VoiceEnded(Some(error)),
+                            });
                         });
+                    if spawned.is_err() {
+                        self.notice = Some("Voice could not start".into());
+                    }
+                }
+                Native::Voice(text) => {
+                    self.notice = text.is_empty().then(|| "No speech heard".into());
+                    if let Some(seat) = &self.seat
+                        && !text.is_empty()
+                    {
+                        seat.send(seat::Input::Commit(text));
                     }
                 }
             }
@@ -857,6 +937,7 @@ impl App {
                 scroll: self.inbox.scroll.min(frame.max_scroll),
                 dragging: false,
                 sideways: false,
+                started: std::time::Instant::now(),
             });
         }
         let Some(gesture) = &mut self.gesture else {
@@ -875,7 +956,13 @@ impl App {
             }
             TouchPhase::Ended => {
                 let frame = self.inbox.layout(screen, safe, scale);
-                if let Some(action) = frame.hit(point) {
+                let held = gesture.started.elapsed() >= std::time::Duration::from_millis(450);
+                let action = if held {
+                    frame.hold(point)
+                } else {
+                    frame.hit(point)
+                };
+                if let Some(action) = action {
                     self.inbox.act(action);
                     self.pump();
                 }

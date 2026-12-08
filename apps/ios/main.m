@@ -13,7 +13,6 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <PhotosUI/PhotosUI.h>
-#import <Speech/Speech.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 extern void bboxy450_ios_main(void);
@@ -21,7 +20,7 @@ extern void bboxy450_ios_open_url(const char *url);
 // The seat screen's native inputs; see `mod shell` in src/mobile.rs.
 extern void bboxy450_ios_image(const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_file(const char *name, const uint8_t *bytes, size_t len);
-extern void bboxy450_ios_voice_text(const char *text, bool done);
+extern void bboxy450_ios_voice_wav(const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_voice_ended(const char *error);
 extern void bboxy450_ios_keyboard(float height);
 extern void bboxy450_ios_changed(void);
@@ -152,36 +151,16 @@ static void shell_attach(void) {
     [top presentViewController:sheet animated:YES completion:nil];
 }
 
-// ---- Voice: speech becomes the draft's text, recognised on the phone when it can be.
+// ---- Voice: a recording goes to the Mac, which turns it into text (whisper.cpp).
 
-static AVAudioEngine *engine;
-static SFSpeechAudioBufferRecognitionRequest *speech_request;
-static SFSpeechRecognitionTask *speech_task;
-static NSString *spoken;
+static AVAudioRecorder *recorder;
 
-static void voice_finish(NSString *error) {
-    if (engine == nil && speech_task == nil) return;
-    [engine stop];
-    [engine.inputNode removeTapOnBus:0];
-    [speech_request endAudio];
-    [speech_task cancel];
-    engine = nil;
-    speech_request = nil;
-    speech_task = nil;
-    [AVAudioSession.sharedInstance setActive:NO
-        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
-    // The draft keeps what was heard, whether or not a final result arrived.
-    bboxy450_ios_voice_text((spoken ?: @"").UTF8String, true);
-    spoken = nil;
-    bboxy450_ios_voice_ended(error.UTF8String);
+static NSURL *voice_file(void) {
+    return [NSURL fileURLWithPath:[NSTemporaryDirectory()
+                                      stringByAppendingPathComponent:@"voice.wav"]];
 }
 
 static void voice_begin(void) {
-    SFSpeechRecognizer *recognizer = [SFSpeechRecognizer new];
-    if (recognizer == nil || !recognizer.isAvailable) {
-        bboxy450_ios_voice_ended("Speech recognition is not available right now");
-        return;
-    }
     NSError *error = nil;
     AVAudioSession *session = AVAudioSession.sharedInstance;
     [session setCategory:AVAudioSessionCategoryRecord mode:AVAudioSessionModeMeasurement
@@ -194,74 +173,43 @@ static void voice_begin(void) {
         bboxy450_ios_voice_ended(error.localizedDescription.UTF8String);
         return;
     }
-    engine = [AVAudioEngine new];
-    speech_request = [SFSpeechAudioBufferRecognitionRequest new];
-    speech_request.shouldReportPartialResults = YES;
-    speech_request.addsPunctuation = YES;
-    if (recognizer.supportsOnDeviceRecognition) speech_request.requiresOnDeviceRecognition = YES;
-    spoken = nil;
-    SFSpeechAudioBufferRecognitionRequest *request = speech_request;
-    AVAudioInputNode *input = engine.inputNode;
-    AVAudioFormat *format = [input outputFormatForBus:0];
-    if (format.sampleRate == 0 || format.channelCount == 0) {
-        engine = nil;
-        speech_request = nil;
-        bboxy450_ios_voice_ended("No microphone input");
-        return;
-    }
-    [input installTapOnBus:0 bufferSize:1024 format:format
-                     block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-        [request appendAudioPCMBuffer:buffer];
-    }];
-    speech_task = [recognizer recognitionTaskWithRequest:request
-        resultHandler:^(SFSpeechRecognitionResult *result, NSError *failure) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (request != speech_request) return;
-            if (result != nil) {
-                spoken = result.bestTranscription.formattedString;
-                if (!result.isFinal) bboxy450_ios_voice_text(spoken.UTF8String, false);
-            }
-            if (failure != nil || result.isFinal) {
-                // "No speech detected" ends a silent take; it is not a fault to report.
-                BOOL quiet = failure == nil || spoken != nil || failure.code == 1110;
-                voice_finish(quiet ? nil : failure.localizedDescription);
-            }
-        });
-    }];
-    [engine prepare];
-    if (![engine startAndReturnError:&error]) {
-        voice_finish(error.localizedDescription);
+    // The form every speech backend reads: 16 kHz, mono, 16-bit PCM.
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @16000,
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO,
+    };
+    recorder = [[AVAudioRecorder alloc] initWithURL:voice_file() settings:settings error:&error];
+    // Ten minutes is the Mac's limit for one recording.
+    if (recorder == nil || ![recorder recordForDuration:600]) {
+        recorder = nil;
+        bboxy450_ios_voice_ended((error.localizedDescription ?: @"No microphone input").UTF8String);
     }
 }
 
 static void shell_voice(bool start) {
     if (!start) {
-        // Ending the audio lets the recogniser deliver its final text.
-        if (speech_request != nil) {
-            [engine stop];
-            [engine.inputNode removeTapOnBus:0];
-            [speech_request endAudio];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                           dispatch_get_main_queue(), ^{ voice_finish(nil); });
-        }
+        if (recorder == nil) return;
+        [recorder stop];
+        recorder = nil;
+        [AVAudioSession.sharedInstance setActive:NO
+            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        NSData *data = [NSData dataWithContentsOfURL:voice_file()];
+        [NSFileManager.defaultManager removeItemAtURL:voice_file() error:nil];
+        bboxy450_ios_voice_wav(data.bytes, data.length);
         return;
     }
-    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-        if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                bboxy450_ios_voice_ended("Allow Speech Recognition for bboxy in Settings");
-            });
-            return;
-        }
-        [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (granted) {
-                    voice_begin();
-                } else {
-                    bboxy450_ios_voice_ended("Allow the microphone for bboxy in Settings");
-                }
-            });
-        }];
+    [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (granted) {
+                voice_begin();
+            } else {
+                bboxy450_ios_voice_ended("Allow the microphone for bboxy in Settings");
+            }
+        });
     }];
 }
 
