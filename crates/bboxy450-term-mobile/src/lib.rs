@@ -12,5 +12,7 @@ mod link;
 mod mobile;
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
 mod relay;
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+mod scroll;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod seat;

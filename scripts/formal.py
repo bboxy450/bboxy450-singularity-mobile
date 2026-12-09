@@ -21,7 +21,8 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("term_formal", vendor / "scripts/formal.py")
 formal = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(formal)
-expected = {"InboxLifecycle": "pass", "BrokenSurfaceRetention": "safety"}
+expected = {"InboxLifecycle": "pass", "BrokenSurfaceRetention": "safety",
+            "ScrollLifecycle": "pass", "BrokenScrollTouchCancellation": "safety"}
 
 
 def run():

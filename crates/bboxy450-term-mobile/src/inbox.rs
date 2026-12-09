@@ -266,6 +266,7 @@ pub(crate) enum Compose {
     Seat(String),
     /// Every open seat of the swarm.
     Swarm(String),
+    RenameSwarm(String),
 }
 
 impl Compose {
@@ -273,6 +274,7 @@ impl Compose {
         match self {
             Compose::Seat(id) => format!("seat:{id}"),
             Compose::Swarm(id) => format!("swarm:{id}"),
+            Compose::RenameSwarm(id) => format!("rename:{id}"),
         }
     }
 }
@@ -578,6 +580,8 @@ pub(crate) struct Inbox {
     catalog: Option<Value>,
     /// The open control sheet.
     sheet: Option<Step>,
+    sheet_scroll: f32,
+    sheet_scroll_limit: std::cell::Cell<f32>,
     /// Control requests sent and not yet finished, by operation ID → label.
     ops: HashMap<String, String>,
     /// A control request running (`false`) or refused (`true`); it replaces the status line.
@@ -591,8 +595,9 @@ pub(crate) enum Action {
     Submit(usize),
     /// A tap on a seat: a harness seat opens, any other shows its menu.
     Seat(String),
-    /// Send the message being written to a seat.
+    /// Submit the field above the list.
     Send,
+    CancelDraft,
     /// A tap on another Mac: open it.
     Machine(usize),
     /// Open a sheet at this step.
@@ -635,6 +640,9 @@ pub(crate) enum Step {
         cwd: Option<String>,
         harness: String,
     },
+    SpawnProfile {
+        spawn: Value,
+    },
     SeatRole {
         seat: String,
     },
@@ -650,8 +658,7 @@ pub(crate) enum Step {
 /// What taking a sheet row does.
 enum Pick {
     Step(Step),
-    /// Write a message to this seat.
-    Compose(String),
+    Compose(Compose),
     /// Send this request; the label names it while it runs and if it is refused.
     Send(String, Value),
     /// Forget a paired Mac.
@@ -836,6 +843,8 @@ impl Inbox {
             open: None,
             catalog: None,
             sheet: None,
+            sheet_scroll: 0.,
+            sheet_scroll_limit: std::cell::Cell::new(0.),
             ops: HashMap::new(),
             notice: None,
         }
@@ -1293,6 +1302,15 @@ impl Inbox {
         self.seats.iter().find(|s| s.id == id)
     }
 
+    fn launch_profiles(&self) -> impl Iterator<Item = &str> {
+        self.catalog
+            .as_ref()
+            .and_then(|catalog| catalog["profiles"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
     /// A harness kind's roles from the catalog, its default first.
     fn roles(&self, harness: &str) -> Vec<(String, bool)> {
         let Some(entry) = self
@@ -1338,34 +1356,44 @@ impl Inbox {
                     Pick::Forget(*peer),
                 )],
             ),
-            Step::Swarm { swarm, name } => (
-                name.clone(),
-                vec![
-                    row(
-                        "New seat",
+            Step::Swarm { swarm, name } => {
+                let mut choices = vec![row(
+                    "New seat",
+                    "",
+                    false,
+                    Pick::Step(Step::Harness {
+                        swarm: Some(swarm.clone()),
+                        cwd: None,
+                    }),
+                )];
+                if self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog["rename_swarm"] == true)
+                {
+                    choices.push(row(
+                        "Rename swarm",
                         "",
                         false,
-                        Pick::Step(Step::Harness {
-                            swarm: Some(swarm.clone()),
-                            cwd: None,
-                        }),
-                    ),
-                    row(
-                        "Delete swarm",
-                        "",
-                        true,
-                        Pick::Step(Step::DeleteSwarm {
-                            swarm: swarm.clone(),
-                            name: name.clone(),
-                        }),
-                    ),
-                ],
-            ),
+                        Pick::Compose(Compose::RenameSwarm(swarm.clone())),
+                    ));
+                }
+                choices.push(row(
+                    "Delete swarm",
+                    "",
+                    true,
+                    Pick::Step(Step::DeleteSwarm {
+                        swarm: swarm.clone(),
+                        name: name.clone(),
+                    }),
+                ));
+                (name.clone(), choices)
+            }
             Step::Seat { seat } => (
                 self.seat(seat)
                     .map_or_else(String::new, |s| format!("{} · {}", s.name, s.role)),
                 vec![
-                    row("Message", "", false, Pick::Compose(seat.clone())),
+                    row("Message", "", false, Pick::Compose(Compose::Seat(seat.clone()))),
                     row(
                         "Change role",
                         "",
@@ -1439,15 +1467,40 @@ impl Inbox {
                         if let Some(cwd) = cwd {
                             spawn["cwd"] = json!(cwd);
                         }
-                        row(
-                            &role,
-                            if default { "default" } else { "" },
-                            false,
-                            Pick::Send(format!("Starting {harness}"), json!({"spawn": spawn})),
-                        )
+                        let pick = if harness == "bboxy450-harness"
+                            && self.launch_profiles().next().is_some()
+                        {
+                            Pick::Step(Step::SpawnProfile { spawn })
+                        } else {
+                            Pick::Send(format!("Starting {harness}"), json!({"spawn": spawn}))
+                        };
+                        row(&role, if default { "default" } else { "" }, false, pick)
                     })
                     .collect(),
             ),
+            Step::SpawnProfile { spawn } => {
+                let default = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog["default_profile"].as_str());
+                let mut choices = vec![row(
+                    "Mac default",
+                    default.unwrap_or(""),
+                    false,
+                    Pick::Send("Starting bboxy450-harness".into(), json!({"spawn": spawn})),
+                )];
+                choices.extend(self.launch_profiles().map(|profile| {
+                    let mut spawn = spawn.clone();
+                    spawn["profile"] = json!(profile);
+                    row(
+                        profile,
+                        "",
+                        false,
+                        Pick::Send(format!("Starting {profile}"), json!({"spawn": spawn})),
+                    )
+                }));
+                ("Profile for the new seat".into(), choices)
+            }
             Step::SeatRole { seat } => {
                 let current = self.seat(seat);
                 let rows = current
@@ -1654,6 +1707,16 @@ impl Inbox {
         }
     }
 
+    fn send_control(&mut self, label: String, mut request: Value) {
+        let op_id = op_id();
+        if let Some(body) = request.as_object_mut().and_then(|o| o.values_mut().next()) {
+            body["op_id"] = json!(op_id);
+        }
+        self.outbox.push(Outgoing::Control(request));
+        self.notice = Some((format!("{label}…"), false));
+        self.ops.insert(op_id, label);
+    }
+
     pub(crate) fn act(&mut self, action: Action) {
         let index = match &action {
             Action::Answer(index, _) | Action::Edit(index) | Action::Submit(index) => *index,
@@ -1663,6 +1726,7 @@ impl Inbox {
                 if self.seat(id).is_some_and(|seat| seat.rich) {
                     self.open = Some(id.clone());
                 } else {
+                    self.sheet_scroll = 0.;
                     self.sheet = Some(Step::Seat { seat: id.clone() });
                 }
                 return;
@@ -1671,18 +1735,34 @@ impl Inbox {
                 let Some(to) = self.compose.take() else {
                     return;
                 };
-                let text = self
-                    .drafts
-                    .remove(&to.key())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
+                let key = to.key();
+                let text = self.drafts.get(&key).map_or("", |draft| draft.trim());
+                if matches!(to, Compose::RenameSwarm(_)) && text.is_empty() {
+                    self.compose = Some(to);
+                    return;
+                }
+                let text = text.to_owned();
+                self.drafts.remove(&key);
                 if !text.is_empty() {
-                    self.notice = Some(("Sending…".into(), false));
-                    self.outbox.push(match to {
+                    let message = match to {
                         Compose::Seat(seat) => Outgoing::Steer { seat, text },
                         Compose::Swarm(swarm) => Outgoing::Say { swarm, text },
-                    });
+                        Compose::RenameSwarm(swarm) => {
+                            self.send_control(
+                                "Renaming swarm".into(),
+                                json!({"rename": {"swarm": swarm, "name": text}}),
+                            );
+                            return;
+                        }
+                    };
+                    self.notice = Some(("Sending…".into(), false));
+                    self.outbox.push(message);
+                }
+                return;
+            }
+            Action::CancelDraft => {
+                if let Some(to) = self.compose.take() {
+                    self.drafts.remove(&to.key());
                 }
                 return;
             }
@@ -1709,6 +1789,7 @@ impl Inbox {
                 return;
             }
             Action::Menu(step) => {
+                self.sheet_scroll = 0.;
                 self.sheet = Some(step.clone());
                 self.focus = None;
                 self.compose = None;
@@ -1725,21 +1806,12 @@ impl Inbox {
                 let Some(choice) = self.sheet_rows(&step).1.into_iter().nth(*row) else {
                     return;
                 };
+                self.sheet_scroll = 0.;
                 match choice.pick {
                     Pick::Step(next) => self.sheet = Some(next),
-                    Pick::Compose(seat) => self.compose = Some(Compose::Seat(seat)),
+                    Pick::Compose(to) => self.compose = Some(to),
                     Pick::Forget(peer) => self.forget = Some(peer),
-                    Pick::Send(label, mut request) => {
-                        let op_id = op_id();
-                        if let Some(body) =
-                            request.as_object_mut().and_then(|o| o.values_mut().next())
-                        {
-                            body["op_id"] = json!(op_id);
-                        }
-                        self.outbox.push(Outgoing::Control(request));
-                        self.notice = Some((format!("{label}…"), false));
-                        self.ops.insert(op_id, label);
-                    }
+                    Pick::Send(label, request) => self.send_control(label, request),
                 }
                 return;
             }
@@ -1767,6 +1839,7 @@ impl Inbox {
             Action::Edit(_)
             | Action::Seat(_)
             | Action::Send
+            | Action::CancelDraft
             | Action::Machine(_)
             | Action::Menu(_)
             | Action::Pick(_)
@@ -1805,13 +1878,23 @@ impl Inbox {
     }
 
     pub(crate) fn scroll_position(&self) -> f32 {
-        self.scroll.min(self.scroll_limit.get())
+        if self.sheet.is_some() {
+            self.sheet_scroll.min(self.sheet_scroll_limit.get())
+        } else {
+            self.scroll.min(self.scroll_limit.get())
+        }
     }
 
     pub(crate) fn scroll_to(&mut self, position: f32) -> bool {
         let previous = self.scroll_position();
-        self.scroll = position.clamp(0., self.scroll_limit.get());
-        self.scroll != previous
+        let next = if self.sheet.is_some() {
+            self.sheet_scroll = position.clamp(0., self.sheet_scroll_limit.get());
+            self.sheet_scroll
+        } else {
+            self.scroll = position.clamp(0., self.scroll_limit.get());
+            self.scroll
+        };
+        next != previous
     }
 
     pub(crate) fn layout(&self, screen: Rect, safe: Rect) -> Frame {
@@ -1853,21 +1936,39 @@ impl Inbox {
         let mut controls = Vec::new();
         let mut holds = Vec::new();
         let mut above = Vec::new();
-        // A message to a seat is written at the top, clear of the keyboard.
+        // The field stays above the keyboard.
         if let Some(to) = &self.compose {
+            let rename = matches!(to, Compose::RenameSwarm(_));
             let bar = Rect::new(x, y, width, CONTROL);
-            let send = Rect::new(bar.right() - 68., bar.y, 68., bar.h);
-            let input = Rect::new(bar.x, bar.y, (bar.w - 76.).max(0.), bar.h);
+            let button_width = if rename { 86. } else { 68. };
+            let send = Rect::new(bar.right() - button_width, bar.y, button_width, bar.h);
+            let cancel = Rect::new(send.x - 92., bar.y, 84., bar.h);
+            let field_right = if rename { cancel.x } else { send.x };
+            let input = Rect::new(bar.x, bar.y, (field_right - bar.x - 8.).max(0.), bar.h);
             let draft = self.drafts.get(&to.key()).filter(|draft| !draft.is_empty());
-            let name = match to {
-                Compose::Seat(seat) => self.seat(seat).map_or("seat", |s| s.name.as_str()).to_owned(),
-                Compose::Swarm(_) => self.active_name().unwrap_or_else(|| "swarm".into()),
-            };
-            let field = draft.cloned().unwrap_or_else(|| format!("Message {name}"));
-            for (bounds, title, fill) in [
+            let field = draft.cloned().unwrap_or_else(|| match to {
+                Compose::Seat(seat) => format!(
+                    "Message {}",
+                    self.seat(seat).map_or("seat", |s| s.name.as_str())
+                ),
+                Compose::Swarm(_) => format!(
+                    "Message {}",
+                    self.active_name().unwrap_or_else(|| "swarm".into())
+                ),
+                Compose::RenameSwarm(_) => "New swarm name".into(),
+            });
+            let buttons = [
                 (input, field.as_str(), palette.focus),
-                (send, "Send", choice),
-            ] {
+                (send, if rename { "Rename" } else { "Send" }, choice),
+            ];
+            above.push((send, Action::Send));
+            if rename {
+                above.push((cancel, Action::CancelDraft));
+            }
+            for (bounds, title, fill) in buttons
+                .into_iter()
+                .chain(rename.then_some((cancel, "Cancel", choice)))
+            {
                 draw.rect(bounds, 8., fill);
                 self.label(
                     &mut draw,
@@ -1883,7 +1984,6 @@ impl Inbox {
                     accent,
                 );
             }
-            above.push((send, Action::Send));
             y += CONTROL + GAP;
         }
         let clip = Rect::new(x, y, width, (safe.bottom() - y - 8.).max(0.));
@@ -1895,7 +1995,7 @@ impl Inbox {
         });
         let max_scroll = (total - GAP - clip.h).max(focus_top);
         self.scroll_limit.set(max_scroll);
-        let scroll = self.scroll_position();
+        let scroll = self.scroll.min(self.scroll_limit.get());
         if clip.w <= 0. || clip.h <= 0. {
             return Frame {
                 draw,
@@ -2153,7 +2253,10 @@ impl Inbox {
         let (title, rows) = self.sheet_rows(step);
         const LINE: f32 = 50.;
         draw.rect(screen, 0., Color([0., 0., 0., 0.55]));
-        let body = 44. + LINE * (rows.len() + 1) as f32 + 10.;
+        let row_height = LINE * rows.len() as f32;
+        let available = (safe.h - 16.).max(0.);
+        let list_height = row_height.min((available - 44. - LINE - 10.).max(0.));
+        let body = 44. + list_height + LINE + 10.;
         let panel = Rect::new(
             safe.x + 8.,
             (safe.bottom() - body - 8.).max(safe.y),
@@ -2171,57 +2274,61 @@ impl Inbox {
         );
         let mut controls = Vec::new();
         let (holds, above) = (Vec::new(), Vec::new());
-        let mut y = panel.y + 44.;
-        let cancel = Choice {
-            title: "Cancel".into(),
-            note: String::new(),
-            danger: false,
-            pick: Pick::Step(step.clone()),
-        };
-        let count = rows.len();
-        for (index, choice) in rows.into_iter().chain(std::iter::once(cancel)).enumerate() {
-            let bounds = Rect::new(panel.x, y, panel.w, LINE);
+        let list = Rect::new(panel.x, panel.y + 44., panel.w, list_height);
+        self.sheet_scroll_limit.set(row_height - list_height);
+        let offset = self.scroll_position();
+        let paint_row = |draw: &mut DrawList, y, title: &str, note: &str, tint, weight| {
             draw.rect(
                 Rect::new(panel.x + 18., y, panel.w - 36., 1.),
                 0.,
                 choice_line(self.dark),
             );
-            let last = index == count;
+            let note_width = if note.is_empty() {
+                0.
+            } else {
+                (note.chars().count() as f32 * 7.4).min(panel.w / 3.)
+            };
+            let title_width = (panel.w - 36. - note_width).max(0.);
             self.label(
-                &mut draw,
-                Rect::new(panel.x + 18., y + 14., panel.w - 36., 22.),
-                &choice.title,
+                draw,
+                Rect::new(panel.x + 18., y + 14., title_width, 22.),
+                title,
                 17.,
-                if last { 500 } else { 600 },
-                if choice.danger {
-                    danger
-                } else if last {
-                    ctx.muted()
-                } else {
-                    accent
-                },
+                weight,
+                tint,
             );
-            if !choice.note.is_empty() {
-                let wide = choice.note.chars().count() as f32 * 7.4;
+            if note_width > 0. {
                 self.label(
-                    &mut draw,
-                    Rect::new(panel.right() - 18. - wide, y + 17., wide, 18.),
-                    &choice.note,
+                    draw,
+                    Rect::new(panel.right() - 18. - note_width, y + 17., note_width, 18.),
+                    note,
                     13.,
                     500,
                     ctx.muted(),
                 );
             }
+        };
+        draw.clip(list, [0.; 4]);
+        for (index, choice) in rows.into_iter().enumerate() {
+            let y = list.y + LINE * index as f32 - offset;
+            let top = y.max(list.y);
+            let bottom = (y + LINE).min(list.bottom());
+            if bottom <= top {
+                continue;
+            }
+            let tint = if choice.danger { danger } else { accent };
+            paint_row(&mut draw, y, &choice.title, &choice.note, tint, 600);
             controls.push((
-                bounds,
-                if last {
-                    Action::Dismiss
-                } else {
-                    Action::Pick(index)
-                },
+                Rect::new(list.x, top, list.w, bottom - top),
+                Action::Pick(index),
             ));
-            y += LINE;
         }
+        draw.unclip();
+        paint_row(&mut draw, list.bottom(), "Cancel", "", ctx.muted(), 500);
+        controls.push((
+            Rect::new(panel.x, list.bottom(), panel.w, LINE),
+            Action::Dismiss,
+        ));
         controls.push((screen, Action::Dismiss));
         Frame {
             draw,
@@ -2610,7 +2717,7 @@ mod tests {
         inbox
     }
 
-    const CATALOG: &str = r#"{"harnesses":[
+    const CATALOG: &str = r#"{"rename_swarm":true,"harnesses":[
         {"kind":"bboxy450-harness","default_role":"solo","roles":["oracle","executor","solo"]},
         {"kind":"claude","default_role":"oracle","roles":["oracle","architect"]}],
         "folders":["/Users/me/mydev/bboxy450-term","/Users/me"]}"#;
@@ -2813,6 +2920,78 @@ mod tests {
         });
         let frame = inbox.layout(SCREEN, SAFE);
         assert!(labels(&frame).contains(&"Starting bboxy450-harness: no folder"));
+    }
+
+    #[test]
+    fn long_profile_catalog_keeps_cancel_visible_and_spawns_the_selected_profile() {
+        let mut inbox = control_inbox();
+        let mut catalog: Value = serde_json::from_str(CATALOG).unwrap();
+        catalog["profiles"] = json!((1..=30).map(|n| format!("profile-{n:02}")).collect::<Vec<_>>());
+        catalog["default_profile"] = json!("profile-01");
+        inbox.receive(Incoming::Catalog(catalog));
+        inbox.act(Action::Menu(Step::Harness {
+            swarm: Some("W1".into()),
+            cwd: None,
+        }));
+        assert!(pick(&mut inbox, "bboxy450-harness").is_none());
+        assert!(pick(&mut inbox, "executor").is_none());
+        let top = inbox.layout(SCREEN, SAFE);
+        assert!(labels(&top).contains(&"Mac default"));
+        assert!(labels(&top).contains(&"Cancel"));
+        assert!(!labels(&top).contains(&"profile-30"));
+        assert!(inbox.scroll_to(f32::MAX));
+        let bottom = inbox.layout(SCREEN, SAFE);
+        bottom.draw.validate().unwrap();
+        assert!(labels(&bottom).contains(&"Cancel"));
+        let point = centre(&bottom, |action| matches!(action, Action::Pick(30)));
+        let action = bottom.hit(point).expect("the last profile is on screen");
+        inbox.act(action);
+        let Some(Outgoing::Control(request)) = inbox.outbox.pop() else {
+            panic!("spawn request");
+        };
+        assert_eq!(request["spawn"]["profile"], "profile-30");
+        assert_eq!(request["spawn"]["role"], "executor");
+        assert_eq!(request["spawn"]["swarm"], "W1");
+        assert_eq!(inbox.scroll_position(), 0.);
+    }
+
+    #[test]
+    fn a_swarm_rename_uses_the_mac_capability_and_control_result() {
+        let mut inbox = control_inbox();
+        let swarm = Step::Swarm {
+            swarm: "W1".into(),
+            name: "term".into(),
+        };
+        inbox.receive(Incoming::Catalog(json!({"harnesses": []})));
+        inbox.act(Action::Menu(swarm.clone()));
+        assert!(!labels(&inbox.layout(SCREEN, SAFE)).contains(&"Rename swarm"));
+
+        inbox.receive(Incoming::Catalog(serde_json::from_str(CATALOG).unwrap()));
+        inbox.act(Action::Menu(swarm.clone()));
+        assert!(pick(&mut inbox, "Rename swarm").is_none());
+        inbox.submit();
+        assert!(inbox.editing());
+        inbox.type_text("Discarded");
+        inbox.act(Action::CancelDraft);
+        assert!(!inbox.editing() && inbox.outbox.is_empty());
+
+        inbox.act(Action::Menu(swarm));
+        assert!(pick(&mut inbox, "Rename swarm").is_none());
+        assert!(labels(&inbox.layout(SCREEN, SAFE)).contains(&"New swarm name"));
+        inbox.type_text("  Builds 🐝  ");
+        inbox.submit();
+        let Some(Outgoing::Control(request)) = inbox.outbox.pop() else {
+            panic!("rename request");
+        };
+        assert_eq!(request["rename"]["swarm"], "W1");
+        assert_eq!(request["rename"]["name"], "Builds 🐝");
+        let op_id = request["rename"]["op_id"].as_str().unwrap();
+        assert_eq!(op_id.len(), 26);
+        inbox.receive(Incoming::Done {
+            op_id: op_id.into(),
+            error: Some("swarm is archived".into()),
+        });
+        assert!(labels(&inbox.layout(SCREEN, SAFE)).contains(&"Renaming swarm: swarm is archived"));
     }
 
     #[test]

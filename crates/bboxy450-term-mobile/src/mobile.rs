@@ -6,6 +6,7 @@
 
 use crate::inbox::{Inbox, Palette};
 use crate::link::{Link, Pair};
+use crate::scroll::{DragSpeed, Momentum};
 use crate::seat::{self, SeatView};
 use bbt_render::{
     chrome::{ChromeRenderer, ChromeTarget, icons::Image},
@@ -17,12 +18,13 @@ use bbt_ui_model::{
     layout::Rect,
 };
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use wgpu::CurrentSurfaceTexture;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::{ElementState, Ime, Touch, TouchPhase, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
     window::{Window, WindowId},
 };
@@ -220,6 +222,7 @@ fn run(event_loop: EventLoop<()>) {
         display: None,
         inbox: Inbox::unpaired(),
         gesture: None,
+        momentum: None,
         link: None,
         pair: None,
         parked: Vec::new(),
@@ -435,7 +438,36 @@ struct Gesture {
     /// Decided at the first eight points of travel: sideways steps between seats.
     sideways: bool,
     /// When the finger went down: a still press of 450 ms is a long press.
-    started: std::time::Instant,
+    started: Instant,
+    speed: DragSpeed,
+    stopped_scroll: bool,
+}
+
+impl Gesture {
+    fn new(id: u64, point: [f32; 2], scroll: f32, stopped_scroll: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            id,
+            origin: point,
+            last: point,
+            scroll,
+            dragging: false,
+            sideways: false,
+            started: now,
+            speed: DragSpeed::new(now),
+            stopped_scroll,
+        }
+    }
+
+    fn scroll_step(&mut self, point: [f32; 2], phase: TouchPhase, now: Instant) -> f32 {
+        let step = self.last[1] - point[1];
+        self.last = point;
+        // Lift often repeats the last move's coordinates.
+        if phase == TouchPhase::Moved || step != 0. {
+            self.speed.sample(step, now);
+        }
+        step
+    }
 }
 
 /// A paired Mac that is not the open one.
@@ -460,6 +492,7 @@ struct App {
     display: Option<Display>,
     inbox: Inbox,
     gesture: Option<Gesture>,
+    momentum: Option<Momentum>,
     /// The open Mac: its link and pairing. `inbox` is its list.
     link: Option<Link>,
     pair: Option<Pair>,
@@ -583,6 +616,14 @@ fn bar_icon(
 }
 
 impl App {
+    fn stop_scrolling(&mut self) {
+        self.gesture = None;
+        self.momentum = None;
+        if let Some(seat) = &self.seat {
+            seat.send(seat::Input::StopScroll);
+        }
+    }
+
     fn open_seat(&mut self, id: String) {
         let Some(pair) = self.pair.clone() else {
             return;
@@ -590,6 +631,7 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
+        self.stop_scrolling();
         let (screen, safe, _) = viewport(&window);
         let size = [screen.w, (safe.bottom() - safe.y - BAR).max(1.)];
         self.sent_size = size;
@@ -606,6 +648,7 @@ impl App {
     }
 
     fn close_seat(&mut self) {
+        self.stop_scrolling();
         if self.recording {
             shell::voice(false);
             self.recording = false;
@@ -726,15 +769,10 @@ impl App {
             return;
         };
         if touch.phase == TouchPhase::Started && self.gesture.is_none() {
-            self.gesture = Some(Gesture {
-                id: touch.id,
-                origin: point,
-                last: point,
-                scroll: 0.,
-                dragging: false,
-                sideways: false,
-                started: std::time::Instant::now(),
-            });
+            if let Some(seat) = &self.seat {
+                seat.send(seat::Input::StopScroll);
+            }
+            self.gesture = Some(Gesture::new(touch.id, point, 0., false));
         }
         let Some(gesture) = &mut self.gesture else {
             return;
@@ -748,15 +786,21 @@ impl App {
             gesture.dragging = true;
             gesture.sideways = dx.abs() > dy.abs() * 1.5;
         }
-        let step = point[1] - gesture.last[1];
-        gesture.last = point;
         let (dragging, sideways) = (gesture.dragging, gesture.sideways);
         let local = [point[0] - layout.view.x, point[1] - layout.view.y];
         match touch.phase {
-            TouchPhase::Moved if dragging && !sideways => {
+            TouchPhase::Moved | TouchPhase::Ended if dragging && !sideways => {
+                let now = Instant::now();
+                let step = gesture.scroll_step(point, touch.phase, now);
                 if let Some(seat) = &self.seat {
-                    // The content follows the finger: down shows earlier output.
-                    seat.send(seat::Input::Drag(local, -step));
+                    if step != 0. {
+                        seat.send(seat::Input::Drag(local, step));
+                    }
+                    if touch.phase == TouchPhase::Ended
+                        && let Some(momentum) = gesture.speed.release(now)
+                    {
+                        seat.send(seat::Input::Fling(local, momentum));
+                    }
                 }
             }
             TouchPhase::Ended if dragging && sideways && dx.abs() >= 70. => {
@@ -1047,15 +1091,13 @@ impl App {
             touch.location.y as f32 / scale,
         ];
         if touch.phase == TouchPhase::Started && self.gesture.is_none() {
-            self.gesture = Some(Gesture {
-                id: touch.id,
-                origin: point,
-                last: point,
-                scroll: self.inbox.scroll_position(),
-                dragging: false,
-                sideways: false,
-                started: std::time::Instant::now(),
-            });
+            let stopped = self.momentum.take().is_some();
+            self.gesture = Some(Gesture::new(
+                touch.id,
+                point,
+                self.inbox.scroll_position(),
+                stopped,
+            ));
         }
         let Some(gesture) = &mut self.gesture else {
             return;
@@ -1068,14 +1110,19 @@ impl App {
         gesture.dragging |= dx.hypot(dy) >= 8.;
         match touch.phase {
             TouchPhase::Moved | TouchPhase::Ended if gesture.dragging => {
+                let now = Instant::now();
+                gesture.scroll_step(point, touch.phase, now);
                 if self.inbox.scroll_to(gesture.scroll - dy) {
                     window.request_redraw();
                 }
+                if touch.phase == TouchPhase::Ended {
+                    self.momentum = gesture.speed.release(now);
+                }
             }
-            TouchPhase::Ended => {
+            TouchPhase::Ended if !gesture.stopped_scroll => {
                 let (screen, safe, _) = viewport(window);
                 let frame = self.inbox.layout(screen, safe);
-                let held = gesture.started.elapsed() >= std::time::Duration::from_millis(450);
+                let held = gesture.started.elapsed() >= Duration::from_millis(450);
                 let action = if held {
                     frame.hold(point)
                 } else {
@@ -1095,6 +1142,26 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(momentum) = &mut self.momentum
+            && let Some(delta) = momentum.step(Instant::now())
+        {
+            let target = self.inbox.scroll_position() + delta;
+            let moved = self.inbox.scroll_to(target);
+            if moved && let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            if !moved || self.inbox.scroll_position() != target || momentum.finished() {
+                self.momentum = None;
+            }
+        }
+        event_loop.set_control_flow(
+            self.momentum
+                .as_ref()
+                .map_or(ControlFlow::Wait, |motion| ControlFlow::WaitUntil(motion.deadline())),
+        );
+    }
+
     fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
         self.pump();
     }
@@ -1121,7 +1188,7 @@ impl ApplicationHandler for App {
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
         self.display = None;
-        self.gesture = None;
+        self.stop_scrolling();
         report("BBOXY_INBOX_SUSPENDED");
     }
 
@@ -1131,6 +1198,7 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => self.stop_scrolling(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 window.request_redraw()
             }
@@ -1198,6 +1266,7 @@ impl ApplicationHandler for App {
                 match drawn {
                     Ok(true) => {}
                     Ok(false) => {
+                        self.stop_scrolling();
                         self.display = None;
                         self.open_display(event_loop, window);
                     }

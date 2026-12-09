@@ -15,6 +15,7 @@
 
 use crate::link::Pair;
 use crate::relay::{self, Relay};
+use crate::scroll::Momentum;
 use bboxy450_harness::frontends::gui::{
     anim::Clock,
     attachments::Intake,
@@ -43,6 +44,8 @@ pub(crate) enum Input {
     Tap([f32; 2]),
     /// A finger moved by `dy` points at `at`.
     Drag([f32; 2], f32),
+    Fling([f32; 2], Momentum),
+    StopScroll,
     Size([f32; 2]),
     Dark(bool),
     Png(Vec<u8>),
@@ -149,15 +152,26 @@ fn run(
     view.invalidate();
     let started = Instant::now();
     let mut keyboard = false;
+    let mut momentum: Option<([f32; 2], Momentum)> = None;
+    let mut stopped_scroll = false;
     loop {
-        let first = match view.anim.next_frame() {
-            Some(ms) => {
-                match rx.recv_timeout(Duration::from_secs_f32((ms / 1000.).max(1. / 60.))) {
-                    Ok(input) => Some(input),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            }
+        let wait = [
+            view.anim
+                .next_frame()
+                .map(|ms| Duration::from_secs_f32((ms / 1000.).max(1. / 60.))),
+            momentum
+                .as_ref()
+                .map(|(_, motion)| motion.deadline().saturating_duration_since(Instant::now())),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let first = match wait {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(input) => Some(input),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
             None => match rx.recv() {
                 Ok(input) => Some(input),
                 Err(_) => return,
@@ -212,7 +226,12 @@ fn run(
                 Input::Drag(at, dy) => {
                     view.wheel(at, dy);
                 }
+                Input::Fling(at, motion) => momentum = Some((at, motion)),
+                Input::StopScroll => stopped_scroll = momentum.take().is_some(),
                 Input::Tap(at) => {
+                    if std::mem::take(&mut stopped_scroll) {
+                        continue;
+                    }
                     if let Some((_, action)) = view
                         .frame
                         .actions
@@ -255,6 +274,12 @@ fn run(
                     }
                 }
             }
+        }
+        if let Some((at, motion)) = &mut momentum
+            && let Some(delta) = motion.step(Instant::now())
+            && (!view.wheel(*at, delta) || motion.finished())
+        {
+            momentum = None;
         }
         view.focused = true;
         bridge.set_width(size[0]);

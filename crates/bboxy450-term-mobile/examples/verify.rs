@@ -77,6 +77,91 @@ macro_rules! inbox_lifecycle {
 inbox_lifecycle!(InboxLifecycle, false);
 inbox_lifecycle!(BrokenSurfaceRetention, surface);
 
+macro_rules! scroll_lifecycle {
+    ($name:ident, $momentum_after_touch:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    foreground: bool = false;
+                    held: bool = false;
+                    momentum: bool = false;
+                }
+                events { Resume; Touch; Lift; Cancel; NextScreen; Suspend; Settle; }
+                on Resume {
+                    case resume when true => {
+                        set foreground = true;
+                        preserve held, momentum;
+                    }
+                }
+                on Touch {
+                    case grab when foreground => {
+                        preserve foreground;
+                        set held = true;
+                        set momentum = $momentum_after_touch;
+                    }
+                    case ignore_touch when !foreground => {
+                        preserve foreground, held, momentum;
+                        ignore Background;
+                    }
+                }
+                on Lift {
+                    case release when foreground && held => {
+                        preserve foreground;
+                        set held = false;
+                        set momentum = true;
+                    }
+                    case ignore_lift when !(foreground && held) => {
+                        preserve foreground, held, momentum;
+                        ignore NoTouch;
+                    }
+                }
+                on Cancel {
+                    case cancel when true => {
+                        preserve foreground;
+                        set held = false;
+                        set momentum = false;
+                    }
+                }
+                on NextScreen {
+                    case leave when true => {
+                        preserve foreground;
+                        set held = false;
+                        set momentum = false;
+                    }
+                }
+                on Suspend {
+                    case suspend when true => {
+                        set foreground = false;
+                        set held = false;
+                        set momentum = false;
+                    }
+                }
+                on Settle {
+                    #[fair(weak)]
+                    case stop when momentum => {
+                        preserve foreground, held;
+                        set momentum = false;
+                    }
+                    case idle when !momentum => {
+                        preserve foreground, held, momentum;
+                        ignore NoMomentum;
+                    }
+                }
+                #[invariant(id = "SCROLL-OWNER")]
+                fn momentum_is_unheld_and_foreground() { !momentum || (foreground && !held) }
+                #[predicate]
+                fn moving() { momentum }
+                #[predicate]
+                fn stopped() { !momentum }
+                #[property(id = "SCROLL-STOPS", leads_to(moving, stopped))];
+            }
+        }
+    }
+}
+
+scroll_lifecycle!(ScrollLifecycle, false);
+scroll_lifecycle!(BrokenScrollTouchCancellation, momentum);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -91,6 +176,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         root,
         &mut manifest,
     )?;
+    export(ScrollLifecycle::model(), "pass", root, &mut manifest)?;
+    export(BrokenScrollTouchCancellation::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }
