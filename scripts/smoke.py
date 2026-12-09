@@ -197,7 +197,7 @@ def ios():
         run(*IOS, "boot", udid)
     try:
         run(*IOS, "bootstatus", udid, timeout=240)
-        run(*IOS, "install", udid, ROOT / "apps/ios/bboxy450-term-mobile.app", timeout=150)
+        run(*IOS, "install", udid, ROOT / "apps/ios/bboxy450-singularity-mobile.app", timeout=150)
         log = OUT / "ios.log"
         with log.open("wb") as writer:
             app = subprocess.Popen(
@@ -259,7 +259,7 @@ def android():
             until(f"Android boot (see {emulator_log})", booted, seconds=240, process=emulator)
             adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
             adb("shell", "wm", "dismiss-keyguard")
-            adb("install", "-r", ROOT / "target/android/bboxy450-term-mobile.apk", timeout=60)
+            adb("install", "-r", ROOT / "target/android/bboxy450-singularity-mobile.apk", timeout=60)
             adb("shell", "am", "force-stop", APP)
             adb("logcat", "-c")
             component = f"{APP}/android.app.NativeActivity"

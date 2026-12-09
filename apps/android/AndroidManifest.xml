@@ -9,7 +9,7 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bboxy450.term.mobile" android:versionCode="1" android:versionName="0.1.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
-    <application android:label="bboxy450 Inbox" android:hasCode="false"
+    <application android:label="singularity" android:hasCode="false"
         android:debuggable="true" android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="android.app.NativeActivity" android:exported="true"

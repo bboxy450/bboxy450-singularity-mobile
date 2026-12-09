@@ -22,7 +22,7 @@ make testflight    # clean-tree archive, then one upload to App Store Connect
 | Fact | Value |
 | --- | --- |
 | Bundle ID | `com.bboxy450.term.mobile` (`apps/ios/Info.plist`) |
-| Name on the home screen | `bboxy` (`CFBundleDisplayName`, set by the script) |
+| Name on the home screen | `singularity` (`CFBundleDisplayName` in the app plist) |
 | Team | `UQB3368A84`, Wild Honey on the Porch, LLC (`ASC_TEAM_ID` overrides it) |
 | Version | `CFBundleShortVersionString` in `apps/ios/Info.plist` (0.1.0) |
 | Build number | `git rev-list --count HEAD`, or `BUILD=n` to override it. Apple refuses a number it has already received |
@@ -35,7 +35,7 @@ make testflight    # clean-tree archive, then one upload to App Store Connect
    It builds `aarch64-apple-ios` with `--release` and links `apps/ios/main.m`
    with clang. `actool` compiles the icon. The script writes `Info.plist`,
    including the `DT*` toolchain keys that the App Store validator checks,
-   and signs ad hoc. The result is `target/ios/bboxy450-term-mobile.xcarchive`, and
+   and signs ad hoc. The result is `target/ios/bboxy450-singularity-mobile.xcarchive`, and
    `target/ios/archive.json` records the version, build number and commit.
 2. **`make ios-ipa`** (optional) exports a signed App Store IPA to
    `target/ios/export/` without uploading it. This checks signing on its own:

@@ -40,7 +40,7 @@ IOS_TARGET := aarch64-apple-ios-sim
 IOS_SIM_PROFILE ?= dev
 IOS_SIM_DEVICE ?= booted
 IOS_SIM_ARTIFACTS := $(if $(filter dev,$(IOS_SIM_PROFILE)),debug,$(IOS_SIM_PROFILE))
-IOS_BUNDLE := apps/ios/bboxy450-term-mobile.app
+IOS_BUNDLE := apps/ios/bboxy450-singularity-mobile.app
 ANDROID_OUT := target/android
 ANDROID_BUILD := $(ANDROID_HOME)/build-tools/$(ANDROID_BUILD_TOOLS)
 android-apk android-smoke: export JAVA_HOME = $(shell brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home
@@ -60,7 +60,7 @@ ios-sim:
 	  -framework CoreGraphics -framework CoreText -framework CoreFoundation \
 	  -framework IOSurface -framework Security \
 	  -framework ImageIO -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
-	  -o "$(IOS_BUNDLE)/bboxy450-term-mobile"
+	  -o "$(IOS_BUNDLE)/bboxy450-singularity-mobile"
 	@if [ "$(IOS_SIM_DEVICE)" != booted ] || xcrun simctl list devices booted | grep -q Booted; then \
 	  xcrun simctl install "$(IOS_SIM_DEVICE)" "$(IOS_BUNDLE)" && echo "installed in the simulator"; fi
 
@@ -90,7 +90,7 @@ android-apk:
 	  -storetype PKCS12 -keystore "$(ANDROID_OUT)/smoke.p12" -storepass bboxy450-smoke \
 	  -keypass bboxy450-smoke -alias smoke -dname 'CN=bboxy450 mobile smoke' -keyalg RSA -validity 3650
 	"$(ANDROID_BUILD)/apksigner" sign --ks "$(ANDROID_OUT)/smoke.p12" --ks-pass pass:bboxy450-smoke \
-	  --out "$(ANDROID_OUT)/bboxy450-term-mobile.apk" "$(ANDROID_OUT)/aligned.apk"
+	  --out "$(ANDROID_OUT)/bboxy450-singularity-mobile.apk" "$(ANDROID_OUT)/aligned.apk"
 
 android-smoke: android-apk
 	python3 scripts/smoke.py android

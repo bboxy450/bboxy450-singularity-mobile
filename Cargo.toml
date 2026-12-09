@@ -13,7 +13,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-repository = "https://github.com/bboxy450/bboxy450-term-mobile"
+repository = "https://github.com/bboxy450/bboxy450-singularity-mobile"
 
 [workspace.dependencies]
 bbt-ui-model = { package = "bboxy450-ui-core", path = "vendor/bboxy450-term/crates/bbt-ui-model" }

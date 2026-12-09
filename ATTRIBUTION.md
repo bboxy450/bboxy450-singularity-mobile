@@ -1,6 +1,7 @@
 # Attribution
 
-Project: bboxy450-term-mobile — https://github.com/bboxy450/bboxy450-term-mobile
+Project: bboxy450-singularity-mobile — https://github.com/bboxy450/bboxy450-singularity-mobile
+Former project name and source origin: bboxy450-term-mobile (https://github.com/bboxy450/bboxy450-term-mobile)
 License: Respectful Slop License 1.0-Draft (`LICENSE`), the same as bboxy450-term.
 Policy: https://github.com/bboxy450/bboxy450-term/blob/main/ATTRIBUTION.md
 

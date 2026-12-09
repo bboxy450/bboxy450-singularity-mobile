@@ -6,7 +6,7 @@
 # Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 """Build, archive and upload the iPhone app to TestFlight without an Xcode project.
 
-  ios-release.py archive   device build -> target/ios/bboxy450-term-mobile.xcarchive
+  ios-release.py archive   device build -> target/ios/bboxy450-singularity-mobile.xcarchive
   ios-release.py ipa       archive -> signed App Store IPA in target/ios/export (no upload)
   ios-release.py upload    archive -> App Store Connect (TestFlight), once per build number
 
@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target/ios"
-NAME = "bboxy450-term-mobile"
+NAME = "bboxy450-singularity-mobile"
 ARCHIVE = OUT / f"{NAME}.xcarchive"
 TARGET = "aarch64-apple-ios"
 TEAM = os.environ.get("ASC_TEAM_ID", "UQB3368A84")
@@ -89,7 +89,6 @@ def archive():
         "CFBundleSupportedPlatforms": ["iPhoneOS"],
         "CFBundleDevelopmentRegion": "en",
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleDisplayName": "bboxy",
         "LSRequiresIPhoneOS": True,
         "ITSAppUsesNonExemptEncryption": False,
         "UIRequiredDeviceCapabilities": ["arm64", "metal"],

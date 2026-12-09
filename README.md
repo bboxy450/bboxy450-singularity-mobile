@@ -1,6 +1,6 @@
-# bboxy450-term-mobile
+# bboxy450-singularity-mobile
 
-A phone app for the bboxy450-term on your Mac. Most work stays on the Mac; the
+A phone app for bboxy450-singularity on your Mac. Most work stays on the Mac; the
 phone watches and steers.
 
 - **Swarms and seats.** Every swarm with its seats and their live state: working,
@@ -15,13 +15,13 @@ phone watches and steers.
   the Mac under `run/phone/files`; the draft gets the path).
 - **Light and dark** follow the system.
 
-The app dials the Mac's phone door over Tailscale (bboxy450-term
+The app dials the Mac's phone door over Tailscale (bboxy450-singularity
 `crates/bbt-mux/src/phone_door.rs`, port 47450). To pair it, create
 `~/Library/Application Support/bboxy450-term/run/phone/token` (64 hex
-characters, mode 0600), restart bboxy450-term, and open the link written to
+characters, mode 0600), restart bboxy450-singularity, and open the link written to
 `run/phone/pair-url` on the phone, for example by scanning it as a QR code with
 the Camera. Until it is paired, the app shows one line saying so. It draws the same Rust UI kit as
-[bboxy450-term](https://github.com/bboxy450/bboxy450-term), pinned under
+[bboxy450-singularity](https://github.com/bboxy450/bboxy450-singularity), pinned under
 `vendor/bboxy450-term`.
 
 Start on an Apple silicon Mac with Xcode and an iOS simulator runtime from iOS 17 through 26,
@@ -58,7 +58,7 @@ This gate also runs under `make test`.
 ## `make ios-sim`
 
 Builds the Rust static library for `aarch64-apple-ios-sim` and links it with
-Clang into `apps/ios/bboxy450-term-mobile.app`. The bundle uses an Info.plist
+Clang into `apps/ios/bboxy450-singularity-mobile.app`. The bundle uses an Info.plist
 and an Objective-C entry point, `apps/ios/main.m`, whose scene delegate gives winit's
 window to the UIScene that iOS 27 requires. It needs no Xcode project or Apple account.
 The smoke test uses the newest installed runtime.
@@ -86,7 +86,7 @@ and prints the sizes of the SDK, image, emulator, NDK and JDK.
 ## `make android-apk`
 
 Builds a Rust ARM64 `.so` with cargo-ndk and packages it as a NativeActivity
-debug APK at `target/android/bboxy450-term-mobile.apk`. The build creates a
+debug APK at `target/android/bboxy450-singularity-mobile.apk`. The build creates a
 local throwaway APK signing key under `target/android`.
 
 ## `make android-smoke`
