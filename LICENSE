@@ -1,11 +1,11 @@
-Respectful Slop License
+bboxy450 Software License
 Version 1.0-Draft, October 2026
 
 This custom license is derived from, and differs from, the Apache License,
 Version 2.0. It is not the Apache License and is not endorsed by the
 Apache Software Foundation.
 
-Custom license reference: LicenseRef-Respectful-Slop-1.0-Draft
+Custom license reference: LicenseRef-bboxy450-Software-License-1.0-Draft
 
    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
@@ -262,7 +262,7 @@ license conditions.
    Suggested source header, using the language's comment syntax:
 
      Copyright [YEAR] [COPYRIGHT HOLDER]
-     SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+     SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
      Project: [PROJECT NAME]
      Source: [CANONICAL PROJECT URL]
      License text: [URL OR RELATIVE PATH TO LICENSE]
@@ -273,7 +273,7 @@ license conditions.
      [CANONICAL PROJECT URL]
      Copyright [YEAR] [COPYRIGHT HOLDER]
 
-     Licensed under the Respectful Slop License, Version 1.0-Draft.
+     Licensed under the bboxy450 Software License, Version 1.0-Draft.
      The complete terms appear in LICENSE.
 
    Keep NOTICE factual. Operative obligations belong in the license text.
@@ -286,7 +286,7 @@ license conditions.
      // Applies to: [FUNCTION, TYPE, OR BLOCK]
      // Original source: [FILE OR SYMBOL, AND REVISION IF AVAILABLE]
      // Copyright [YEAR] [UPSTREAM COPYRIGHT HOLDER]
-     // This portion: Respectful Slop License 1.0-Draft; see [LICENSE PATH].
+     // This portion: bboxy450 Software License 1.0-Draft; see [LICENSE PATH].
 
    Example for a modified portion:
 
@@ -295,7 +295,7 @@ license conditions.
      // Original source: [FILE OR SYMBOL, AND REVISION IF AVAILABLE]
      // Changes: [BRIEF DESCRIPTION OF YOUR CHANGES]
      // Copyright [YEAR] [UPSTREAM COPYRIGHT HOLDER]
-     // This portion: Respectful Slop License 1.0-Draft; see [LICENSE PATH].
+     // This portion: bboxy450 Software License 1.0-Draft; see [LICENSE PATH].
 
    Preserve any other applicable upstream notices. A short credit comment
    does not replace the obligation to supply the license on distribution.
