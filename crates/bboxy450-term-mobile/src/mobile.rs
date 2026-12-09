@@ -1041,18 +1041,17 @@ impl App {
         if self.seat.is_some() {
             return self.seat_touch(window, touch);
         }
-        let (screen, safe, scale) = viewport(window);
+        let scale = window.scale_factor() as f32;
         let point = [
             touch.location.x as f32 / scale,
             touch.location.y as f32 / scale,
         ];
         if touch.phase == TouchPhase::Started && self.gesture.is_none() {
-            let frame = self.inbox.layout(screen, safe);
             self.gesture = Some(Gesture {
                 id: touch.id,
                 origin: point,
                 last: point,
-                scroll: self.inbox.scroll.min(frame.max_scroll),
+                scroll: self.inbox.scroll_position(),
                 dragging: false,
                 sideways: false,
                 started: std::time::Instant::now(),
@@ -1069,10 +1068,12 @@ impl App {
         gesture.dragging |= dx.hypot(dy) >= 8.;
         match touch.phase {
             TouchPhase::Moved | TouchPhase::Ended if gesture.dragging => {
-                let frame = self.inbox.layout(screen, safe);
-                self.inbox.scroll = (gesture.scroll - dy).clamp(0., frame.max_scroll);
+                if self.inbox.scroll_to(gesture.scroll - dy) {
+                    window.request_redraw();
+                }
             }
             TouchPhase::Ended => {
+                let (screen, safe, _) = viewport(window);
                 let frame = self.inbox.layout(screen, safe);
                 let held = gesture.started.elapsed() >= std::time::Duration::from_millis(450);
                 let action = if held {
@@ -1090,7 +1091,6 @@ impl App {
         if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
             self.gesture = None;
         }
-        window.request_redraw();
     }
 }
 

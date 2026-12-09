@@ -22,7 +22,8 @@ help:
 	  'make test                      Run fixture tests and render the Inbox on the host' \
 	  'make test-formal               Check the bounded fixture lifecycle model' \
 	  'make test-licenses             Verify license and attribution notices' \
-	  'make ios-sim                   Build the iOS Simulator bundle; install it if one is booted' \
+	  'make ios-sim                   Build and install the Simulator app when a device is booted' \
+	  '  IOS_SIM_PROFILE=release IOS_SIM_DEVICE=<udid> builds for native profiling' \
 	  'make ios-smoke                 Boot, launch and capture the iOS Simulator' \
 	  'make ios-archive [BUILD=n]     Build the device app into target/ios/*.xcarchive' \
 	  'make ios-ipa                   Sign the archive into an App Store IPA (no upload)' \
@@ -36,6 +37,9 @@ android-tools:
 	sh scripts/android-tools.sh
 
 IOS_TARGET := aarch64-apple-ios-sim
+IOS_SIM_PROFILE ?= dev
+IOS_SIM_DEVICE ?= booted
+IOS_SIM_ARTIFACTS := $(if $(filter dev,$(IOS_SIM_PROFILE)),debug,$(IOS_SIM_PROFILE))
 IOS_BUNDLE := apps/ios/bboxy450-term-mobile.app
 ANDROID_OUT := target/android
 ANDROID_BUILD := $(ANDROID_HOME)/build-tools/$(ANDROID_BUILD_TOOLS)
@@ -46,19 +50,19 @@ test: test-licenses test-formal
 
 ios-sim:
 	SDKROOT="$$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-	  cargo build --locked --target $(IOS_TARGET)
+	  cargo build --locked --target $(IOS_TARGET) --profile $(IOS_SIM_PROFILE)
 	mkdir -p "$(IOS_BUNDLE)"
 	cp apps/ios/Info.plist LICENSE ATTRIBUTION.md "$(IOS_BUNDLE)/"
 	xcrun --sdk iphonesimulator clang -Wl,-S -target arm64-apple-ios17.0-simulator \
 	  -isysroot "$$(xcrun --sdk iphonesimulator --show-sdk-path)" -fobjc-arc apps/ios/main.m \
-	  target/$(IOS_TARGET)/debug/libbboxy450_term_mobile.a \
+	  target/$(IOS_TARGET)/$(IOS_SIM_ARTIFACTS)/libbboxy450_term_mobile.a \
 	  -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
 	  -framework CoreGraphics -framework CoreText -framework CoreFoundation \
 	  -framework IOSurface -framework Security \
 	  -framework ImageIO -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
 	  -o "$(IOS_BUNDLE)/bboxy450-term-mobile"
-	@if xcrun simctl list devices booted | grep -q Booted; then \
-	  xcrun simctl install booted "$(IOS_BUNDLE)" && echo "installed in the booted simulator"; fi
+	@if [ "$(IOS_SIM_DEVICE)" != booted ] || xcrun simctl list devices booted | grep -q Booted; then \
+	  xcrun simctl install "$(IOS_SIM_DEVICE)" "$(IOS_BUNDLE)" && echo "installed in the simulator"; fi
 
 ios-smoke: ios-sim
 	python3 scripts/smoke.py ios

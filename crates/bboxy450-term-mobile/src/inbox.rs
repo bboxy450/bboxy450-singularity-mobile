@@ -23,7 +23,7 @@ use bbt_ui_model::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::link::{Incoming, Outgoing, op_id};
 
@@ -296,7 +296,7 @@ enum Card<'a> {
     /// is the open one, whose swarms follow.
     Machine {
         peer: Option<usize>,
-        layout: c::Layout,
+        layout: Rc<c::Layout>,
     },
     Question(&'a Question),
     /// The desktop's swarm card, laid out at the origin for the list's width.
@@ -309,18 +309,14 @@ enum Card<'a> {
     /// The desktop's dashed "new swarm" row.
     NewSwarm(c::Layout),
     /// The desktop's Tasks (`chat` false) or Chat panel for the active swarm.
-    Panel { chat: bool, layout: c::Layout },
+    Panel { chat: bool, layout: Rc<c::Layout> },
 }
 
 impl Card<'_> {
     fn height(&self) -> f32 {
         match self {
-            Card::Machine { layout, .. }
-            | Card::Swarm { layout, .. }
-            | Card::NewSwarm(layout)
-            | Card::Panel { layout, .. } => {
-                layout.rect.h
-            }
+            Card::Swarm { layout, .. } | Card::NewSwarm(layout) => layout.rect.h,
+            Card::Machine { layout, .. } | Card::Panel { layout, .. } => layout.rect.h,
             Card::Question(_) => ROW,
         }
     }
@@ -336,6 +332,41 @@ fn named(layout: &c::Layout, out: &mut Vec<(String, Rect)>) {
     }
     for child in &layout.children {
         named(child, out);
+    }
+}
+
+// StreamDock lays out its entries as direct children of a column. Preserve the
+// panel's chrome and its measured height, and keep a neighbor on each edge for
+// row decorations that extend beyond the row's bounds.
+fn panel_view(node: &c::Layout, top: f32, bottom: f32) -> c::Layout {
+    let children = if matches!(&node.kind, c::LayoutKind::Named(key) if key == "dock/rows") {
+        node.children
+            .iter()
+            .map(|column| {
+                let rows = &column.children;
+                let start = rows
+                    .partition_point(|row| row.rect.bottom() <= top)
+                    .saturating_sub(1);
+                let end = (rows.partition_point(|row| row.rect.y < bottom) + 1).min(rows.len());
+                c::Layout {
+                    rect: column.rect,
+                    baseline: column.baseline,
+                    kind: column.kind.clone(),
+                    children: rows[start..end].to_vec(),
+                }
+            })
+            .collect()
+    } else {
+        node.children
+            .iter()
+            .map(|child| panel_view(child, top, bottom))
+            .collect()
+    };
+    c::Layout {
+        rect: node.rect,
+        baseline: node.baseline,
+        kind: node.kind.clone(),
+        children,
     }
 }
 
@@ -477,6 +508,26 @@ const FIXTURE: &str = r#"{
   "cursor":"fixture"
 }"#;
 
+#[derive(PartialEq)]
+struct MachineLayoutKey {
+    width: f32,
+    dark: bool,
+    online: bool,
+    seats: usize,
+    year: i32,
+    day: i32,
+    utc_offset: libc::c_long,
+}
+
+struct PanelLayout {
+    swarm: String,
+    name: String,
+    width: f32,
+    dark: bool,
+    open: bool,
+    layout: Rc<c::Layout>,
+}
+
 pub(crate) struct Inbox {
     questions: Questions,
     seats: Vec<Seat>,
@@ -484,6 +535,7 @@ pub(crate) struct Inbox {
     /// the seats name their swarms.
     swarms: Option<Vec<Swarm>>,
     usage: Option<Value>,
+    machine_layout: RefCell<Option<(MachineLayoutKey, Rc<c::Layout>)>>,
     /// This Mac's name; empty until one is paired.
     pub(crate) machine: String,
     /// The other paired Macs; the app sets them before layout.
@@ -507,6 +559,7 @@ pub(crate) struct Inbox {
     board: Option<Board>,
     /// Tasks and Chat open or folded, in that order.
     panels: [bool; 2],
+    panel_layouts: [RefCell<Option<PanelLayout>>; 2],
     /// The list's width at the last layout; swarm cards are laid out for it.
     width: std::cell::Cell<f32>,
     metrics: Metrics,
@@ -516,6 +569,7 @@ pub(crate) struct Inbox {
     drafts: HashMap<String, String>,
     focus: Option<usize>,
     pub(crate) scroll: f32,
+    scroll_limit: std::cell::Cell<f32>,
     /// The system appearance; the app sets it before each layout.
     pub(crate) dark: bool,
     /// A harness seat the operator tapped; the app takes it and opens the seat.
@@ -624,7 +678,6 @@ fn short_path(path: &str) -> String {
 
 pub(crate) struct Frame {
     pub(crate) draw: DrawList,
-    pub(crate) max_scroll: f32,
     clip: Rect,
     controls: Vec<(Rect, Action)>,
     /// What a long press does, where it differs from a tap.
@@ -757,6 +810,7 @@ impl Inbox {
             seats: Vec::new(),
             swarms: None,
             usage: None,
+            machine_layout: RefCell::new(None),
             machine: String::new(),
             peers: Vec::new(),
             switch: None,
@@ -769,6 +823,7 @@ impl Inbox {
             active: None,
             board: None,
             panels: [true, true],
+            panel_layouts: Default::default(),
             width: std::cell::Cell::new(350.),
             metrics: Metrics::default(),
             pending: HashMap::new(),
@@ -776,6 +831,7 @@ impl Inbox {
             drafts: HashMap::new(),
             focus: None,
             scroll: 0.,
+            scroll_limit: std::cell::Cell::new(0.),
             dark: true,
             open: None,
             catalog: None,
@@ -880,6 +936,37 @@ impl Inbox {
         }
     }
 
+    fn open_machine_layout(&self) -> Option<Rc<c::Layout>> {
+        if self.machine.is_empty() {
+            return None;
+        }
+        let now = local(self.now);
+        let key = MachineLayoutKey {
+            width: self.width.get(),
+            dark: self.dark,
+            online: self.online(),
+            seats: self.seats.len(),
+            year: now.tm_year,
+            day: now.tm_yday,
+            utc_offset: now.tm_gmtoff,
+        };
+        let mut cached = self.machine_layout.borrow_mut();
+        if let Some((previous, layout)) = cached.as_ref()
+            && *previous == key
+        {
+            return Some(Rc::clone(layout));
+        }
+        let layout = Rc::new(self.machine_card(
+            &self.machine,
+            key.online,
+            key.seats,
+            self.usage.as_ref(),
+            true,
+        )?);
+        *cached = Some((key, Rc::clone(&layout)));
+        Some(layout)
+    }
+
     /// This Mac, its questions, each of its swarms (in the Mac's order) as the
     /// desktop's card, the row that starts a swarm, then the other paired Macs.
     fn cards(&self) -> impl Iterator<Item = Card<'_>> {
@@ -953,24 +1040,15 @@ impl Inbox {
             })
             .flatten()
             .map(Card::NewSwarm);
-        let machine = (!self.machine.is_empty())
-            .then(|| {
-                self.machine_card(
-                    &self.machine,
-                    self.online(),
-                    self.seats.len(),
-                    self.usage.as_ref(),
-                    true,
-                )
-            })
-            .flatten()
+        let machine = self
+            .open_machine_layout()
             .map(|layout| Card::Machine { peer: None, layout });
         let peers = self.peers.iter().enumerate().filter_map(|(index, peer)| {
             let layout =
                 self.machine_card(&peer.name, peer.online, peer.seats, peer.usage.as_ref(), false)?;
             Some(Card::Machine {
                 peer: Some(index),
-                layout,
+                layout: Rc::new(layout),
             })
         });
         let panels = [false, true]
@@ -1039,11 +1117,38 @@ impl Inbox {
     }
 
     /// The desktop's Tasks or Chat panel for the active swarm, laid out at the list's width.
-    fn panel(&self, chat: bool) -> Option<c::Layout> {
+    fn panel(&self, chat: bool) -> Option<Rc<c::Layout>> {
+        let swarm = self.active.as_ref()?;
         let name = self.active_name()?;
+        let index = usize::from(chat);
+        let open = self.panels[index];
+        let width = self.width.get();
+        let mut cached = self.panel_layouts[index].borrow_mut();
+        if let Some(panel) = cached.as_ref()
+            && panel.swarm == *swarm
+            && panel.name == name
+            && panel.width == width
+            && panel.dark == self.dark
+            && panel.open == open
+        {
+            return Some(Rc::clone(&panel.layout));
+        }
+
+        let layout = Rc::new(self.build_panel(chat, &name, open)?);
+        *cached = Some(PanelLayout {
+            swarm: swarm.clone(),
+            name,
+            width,
+            dark: self.dark,
+            open,
+            layout: Rc::clone(&layout),
+        });
+        Some(layout)
+    }
+
+    fn build_panel(&self, chat: bool, name: &str, open: bool) -> Option<c::Layout> {
         let ctx = self.ui_ctx();
         let width = self.width.get();
-        let open = self.panels[usize::from(chat)];
         let board = self
             .board
             .as_ref()
@@ -1169,7 +1274,7 @@ impl Inbox {
             title,
             color: Color::hex(color).0,
             count: &count,
-            note: Some(&name),
+            note: Some(name),
             open,
         }
         .element(ctx, [width, Accordion::chrome_height(ctx, open) + body_h], body)
@@ -1441,6 +1546,9 @@ impl Inbox {
             Incoming::Board(board) => {
                 if let Ok(board) = serde_json::from_value::<Board>(board) {
                     self.board = Some(board);
+                    for layout in &mut self.panel_layouts {
+                        *layout.get_mut() = None;
+                    }
                 }
             }
             Incoming::Questions(items) => {
@@ -1473,7 +1581,10 @@ impl Inbox {
                         .collect(),
                 );
             }
-            Incoming::Usage(usage) => self.usage = Some(usage),
+            Incoming::Usage(usage) => {
+                self.usage = Some(usage);
+                *self.machine_layout.get_mut() = None;
+            }
             Incoming::Catalog(catalog) => self.catalog = Some(catalog),
             Incoming::Done { op_id, error } => {
                 if let Some(label) = self.ops.remove(&op_id) {
@@ -1693,6 +1804,16 @@ impl Inbox {
         self.focus = None;
     }
 
+    pub(crate) fn scroll_position(&self) -> f32 {
+        self.scroll.min(self.scroll_limit.get())
+    }
+
+    pub(crate) fn scroll_to(&mut self, position: f32) -> bool {
+        let previous = self.scroll_position();
+        self.scroll = position.clamp(0., self.scroll_limit.get());
+        self.scroll != previous
+    }
+
     pub(crate) fn layout(&self, screen: Rect, safe: Rect) -> Frame {
         let palette = Palette::of(self.dark);
         let ctx = DrawCtx::new(palette.theme, Density::Comfortable);
@@ -1773,11 +1894,11 @@ impl Inbox {
             cards.iter().take(index).map(|c| c.height() + GAP).sum()
         });
         let max_scroll = (total - GAP - clip.h).max(focus_top);
-        let scroll = self.scroll.clamp(0., max_scroll);
+        self.scroll_limit.set(max_scroll);
+        let scroll = self.scroll_position();
         if clip.w <= 0. || clip.h <= 0. {
             return Frame {
                 draw,
-                max_scroll,
                 clip,
                 controls,
                 holds,
@@ -1880,9 +2001,10 @@ impl Inbox {
                 continue;
             }
             if let Card::Panel { chat, layout } = &card {
-                paint_at(layout, ui_ctx, [x, top], &mut draw);
+                let visible = panel_view(layout, clip.y - top, clip.bottom() - top);
+                paint_at(&visible, ui_ctx, [x, top], &mut draw);
                 let mut nodes = Vec::new();
-                named(layout, &mut nodes);
+                named(&visible, &mut nodes);
                 for (key, r) in &nodes {
                     let placed = Rect::new(x, top + r.y, width, r.h);
                     if key.ends_with("/head") {
@@ -2021,7 +2143,6 @@ impl Inbox {
         let Some(step) = &self.sheet else {
             return Frame {
                 draw,
-                max_scroll,
                 clip,
                 controls,
                 holds,
@@ -2104,7 +2225,6 @@ impl Inbox {
         controls.push((screen, Action::Dismiss));
         Frame {
             draw,
-            max_scroll,
             clip: screen,
             controls,
             holds,
@@ -2325,7 +2445,7 @@ mod tests {
     fn accepts_visible_choices_once_and_clips_scroll_hits() {
         let mut inbox = Inbox::fixture();
         let frame = inbox.layout(SCREEN, SAFE);
-        assert!(frame.max_scroll > 0.);
+        assert!(inbox.scroll_limit.get() > 0.);
         let hit = frame
             .hit([80., frame.clip.y + 110.])
             .expect("the first answer button");
@@ -2625,6 +2745,39 @@ mod tests {
         assert!(!frame.draw.primitives.iter().any(
             |p| matches!(p, Prim::Text { text, .. } if text.contains("landed it"))
         ));
+    }
+
+    #[test]
+    fn chat_paints_near_the_viewport_and_refreshes_when_the_board_changes() {
+        let mut inbox = control_inbox();
+        let swarm = inbox.active.clone().unwrap();
+        let body = "The desktop sent a long update for this swarm. ".repeat(12);
+        let board = |tag: &str| {
+            let messages: Vec<_> = (0..30)
+                .map(|i| json!({
+                    "id": format!("m{i}"),
+                    "from": "oracle",
+                    "role": "oracle",
+                    "text": format!("{tag}{i:02}. {body}"),
+                }))
+                .collect();
+            Incoming::Board(json!({"swarm":swarm, "messages":messages}))
+        };
+        inbox.receive(board("old"));
+        inbox.layout(SCREEN, SAFE);
+        assert!(inbox.scroll_to(f32::MAX));
+        assert!(!inbox.scroll_to(f32::MAX));
+        let bottom = inbox.layout(SCREEN, SAFE);
+        let has = |frame: &Frame, text: &str| labels(frame).iter().any(|label| label.contains(text));
+        assert!(has(&bottom, "old29"), "{:?}", labels(&bottom));
+        assert!(!has(&bottom, "old00"));
+        assert!(bottom.controls.iter().any(|(_, action)| matches!(action, Action::Write(_))));
+        bottom.draw.validate().unwrap();
+
+        inbox.receive(board("new"));
+        let updated = inbox.layout(SCREEN, SAFE);
+        assert!(has(&updated, "new29"));
+        assert!(!has(&updated, "old29"));
     }
 
     #[test]
