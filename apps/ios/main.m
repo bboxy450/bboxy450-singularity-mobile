@@ -16,6 +16,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 extern void bboxy450_ios_main(void);
+extern void bboxy450_ios_cartridge(const char *name, const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_open_url(const char *url);
 // The seat screen's native inputs; see `mod shell` in src/mobile.rs.
 extern void bboxy450_ios_image(const uint8_t *bytes, size_t len);
@@ -27,10 +28,29 @@ extern void bboxy450_ios_changed(void);
 extern void bboxy450_ios_shell(bool (*is_dark)(void), void (*attach)(void), void (*voice)(bool));
 
 // A bboxy://pair?... link (the Mac's pairing QR code, read by the Camera) pairs the app.
-static void open_urls(NSSet<UIOpenURLContext *> *contexts) {
-    for (UIOpenURLContext *context in contexts) {
-        bboxy450_ios_open_url(context.URL.absoluteString.UTF8String);
+static void open_document(NSURL *url) {
+    if (!url.isFileURL) {
+        bboxy450_ios_open_url(url.absoluteString.UTF8String);
+        return;
     }
+    if (![url.pathExtension.lowercaseString isEqualToString:@"wasm"]) return;
+    static dispatch_queue_t files;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ files = dispatch_queue_create("bboxy.artifact.files", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(files, ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:url error:nil];
+        NSUInteger limit = 16 * 1024 * 1024;
+        NSData *data = [file readDataUpToLength:limit+1 error:nil];
+        [file closeAndReturnError:nil];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (data.length > limit) data = nil;
+        bboxy450_ios_cartridge(url.lastPathComponent.UTF8String, data.bytes, data.length);
+    });
+}
+
+static void open_urls(NSSet<UIOpenURLContext *> *contexts) {
+    for (UIOpenURLContext *context in contexts) open_document(context.URL);
 }
 
 @interface BboxySceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -219,6 +239,13 @@ static void shell_voice(bool start) {
     if (![scene isKindOfClass:[UIWindowScene class]]) return;
     connected = (UIWindowScene *)scene;
     open_urls(options.URLContexts);
+#if TARGET_OS_SIMULATOR
+    NSString *fixture = NSProcessInfo.processInfo.environment[@"BBOXY_OPEN_WASM_FIXTURE"];
+    if (fixture && [fixture isEqualToString:fixture.lastPathComponent]) {
+        NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+        open_document([docs URLByAppendingPathComponent:fixture]);
+    }
+#endif
     // winit creates and shows its window on UIApplicationDidBecomeActiveNotification,
     // after the scene connects; showing it posts this notification with the window.
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification

@@ -5,6 +5,9 @@
 # Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
 from itertools import groupby
+import hashlib
+import socketserver
+import threading
 import json
 import os
 from pathlib import Path
@@ -170,7 +173,96 @@ def capture(platform, shot):
     return first_button
 
 
-def ios():
+def paired_artifact_smoke(udid, fixture):
+    swarm = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    artifact = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+    token = os.urandom(32).hex()
+    red = fixture.read_bytes()
+    # Replace the red i32.const with a green sky, keeping its signed LEB width.
+    op = bytes.fromhex("41 80 80 fc 07 10 00")
+    assert red.count(op) == 1
+    green = red.replace(op, bytes.fromhex("41 80 fe 83 00 10 00"))
+    builds = [red, green]
+    current = 1
+    observed = set()
+
+    class Door(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(15)
+            def send(obj):
+                self.wfile.write(json.dumps(obj).encode() + b"\n")
+            try:
+                hello = json.loads(self.rfile.readline(65536))
+                if hello.get("hello", {}).get("token") != token:
+                    return
+                send({"hello": {"host": "WASM smoke"}})
+                while line := self.rfile.readline(65536):
+                    msg = json.loads(line)
+                    if "artifact" not in msg:
+                        send({"error": "fixture serves artifacts"})
+                        continue
+                    req = msg["artifact"]
+                    if req["swarm"] != swarm or req["id"] != artifact:
+                        send({"artifact": {"error": "unknown artifact"}})
+                        return
+                    revision = req.get("revision") or current
+                    data = builds[revision - 1]
+                    unchanged = req.get("known") == revision and req.get("root") == "a"*64
+                    observed.add((req.get("revision"), revision))
+                    send({"artifact": {"root":"a"*64, "id":artifact, "revision":revision,
+                                       "digest":hashlib.sha256(data).hexdigest(), "len":0 if unchanged else len(data)}})
+                    if not unchanged:
+                        self.wfile.write(data)
+                    return
+            except (TimeoutError, BrokenPipeError, ConnectionResetError, ValueError):
+                return
+
+    def open_link(url, label, received):
+        output(*IOS, "openurl", udid, url)
+
+        def delivered():
+            if received():
+                return True
+            tree = json.loads(output("baguette", "describe-ui", "--udid", udid))
+            if any(node.get("label") == "Open in “singularity”?" for node in tree["children"]):
+                output("baguette", "tap", "--udid", udid, "--label", "Open")
+            return received()
+
+        until(label, delivered)
+
+    def sky(label, expected):
+        path = OUT / f"ios-wasm-{label}.png"
+        def match():
+            output(*IOS, "io", udid, "screenshot", path)
+            image = Shot(path)
+            return all(near(image.pixel(image.width*x//4, image.height*y//4), expected)
+                       for x in (1,2,3) for y in (1,2,3))
+        until(label, match, seconds=45)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1",0),Door) as server:
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host = f"127.0.0.1:{server.server_address[1]}"
+            pairs = fixture.parent / "pairs.json"
+            open_link(f"bboxy://pair?host={host}&token={token}&name=WASM", "fixture Mac paired",
+                      lambda: pairs.exists() and token in pairs.read_text())
+            url = f"bboxy://artifact/{swarm}/{artifact}"
+            open_link(url, "live revision 1 requested", lambda: (None, 1) in observed)
+            sky("live-one",(255,0,0))
+            current = 2
+            sky("live-two",(0,255,0))
+            open_link(url + "/1", "exact revision 1 requested", lambda: (1, 1) in observed)
+            sky("pinned-one",(255,0,0))
+            print("iOS paired artifact followed revision 2 and opened pinned revision 1")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def ios(wasm=False):
+    name = NAME + "-wasm" if wasm else NAME
     runtimes = json.loads(output(*IOS, "list", "-j", "runtimes"))["runtimes"]
     candidates = [
         r for r in runtimes
@@ -181,16 +273,16 @@ def ios():
         raise RuntimeError("the iOS smoke needs an iOS Simulator runtime 17 or newer")
     runtime = max(candidates, key=lambda r: tuple(int(n) for n in r["version"].split(".")))
     devices = json.loads(output(*IOS, "list", "-j", "devices", "available"))["devices"]
-    matches = [d for d in devices.get(runtime["identifier"], []) if d["name"] == NAME]
+    matches = [d for d in devices.get(runtime["identifier"], []) if d["name"] == name]
     if len(matches) > 1:
-        raise ValueError(f"multiple simulators on {runtime['identifier']} are named {NAME}")
+        raise ValueError(f"multiple simulators on {runtime['identifier']} are named {name}")
     if matches:
         udid = matches[0]["udid"]
         already_booted = matches[0]["state"] == "Booted"
     else:
         phones = [d for d in runtime["supportedDeviceTypes"] if d["name"].startswith("iPhone")]
         phone = next((d for d in phones if d["name"] == "iPhone 17e"), phones[0])
-        udid = output(*IOS, "create", NAME, phone["identifier"], runtime["identifier"]).decode().strip()
+        udid = output(*IOS, "create", name, phone["identifier"], runtime["identifier"]).decode().strip()
         already_booted = False
 
     if not already_booted:
@@ -198,17 +290,35 @@ def ios():
     try:
         run(*IOS, "bootstatus", udid, timeout=240)
         run(*IOS, "install", udid, ROOT / "apps/ios/bboxy450-singularity-mobile.app", timeout=150)
-        log = OUT / "ios.log"
+        env = os.environ.copy()
+        if wasm:
+            container = Path(output(*IOS, "get_app_container", udid, APP, "data").decode().strip())
+            document = container / "Documents" / "sky.wasm"
+            document.parent.mkdir(exist_ok=True)
+            document.write_bytes((ROOT / "crates/bboxy450-term-mobile/tests/sky.wasm").read_bytes())
+            env["SIMCTL_CHILD_BBOXY_OPEN_WASM_FIXTURE"] = document.name
+        log = OUT / ("ios-wasm.log" if wasm else "ios.log")
         with log.open("wb") as writer:
             app = subprocess.Popen(
                 [*IOS, "launch", "--console", "--terminate-running-process", udid, APP],
-                stdout=writer, stderr=subprocess.STDOUT,
+                stdout=writer, stderr=subprocess.STDOUT, env=env,
             )
             try:
                 line = until(f"iOS {READY} (see {log})", lambda: marker(log, READY),
                              seconds=60, process=app)
                 print(line)
-                capture("ios", lambda path: output(*IOS, "io", udid, "screenshot", path))
+                if wasm:
+                    path = OUT / "ios-wasm.png"
+                    def rendered():
+                        output(*IOS, "io", udid, "screenshot", path)
+                        frame = Shot(path)
+                        return all(near(frame.pixel(frame.width*x//4, frame.height*y//4), (255,0,0))
+                                   for x in (1,2,3) for y in (1,2,3))
+                    until("WASM sky on the iOS Metal surface", rendered, seconds=90, process=app)
+                    print(f"iOS WASM document rendered red at nine screen positions in {path}")
+                    paired_artifact_smoke(udid, document)
+                else:
+                    capture("ios", lambda path: output(*IOS, "io", udid, "screenshot", path))
             finally:
                 stop(app)
     finally:
@@ -302,4 +412,4 @@ def android():
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda signum, _: sys.exit(128 + signum))
-    {"ios": ios, "android": android}[sys.argv[1]]()
+    {"ios": ios, "ios-wasm": lambda: ios(wasm=True), "android": android}[sys.argv[1]]()

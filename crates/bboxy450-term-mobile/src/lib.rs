@@ -5,6 +5,8 @@
 // Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
+mod cartridge;
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 mod inbox;
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
 mod link;

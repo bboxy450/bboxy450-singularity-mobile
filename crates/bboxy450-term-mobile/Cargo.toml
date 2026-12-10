@@ -17,6 +17,8 @@ publish = false
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+sha2 = "0.10"
+bboxy450-wasm = { git = "https://github.com/bboxy450/bboxy450-wasm.git", rev = "fd7fb7363d10679b4c117aa8b02497c49f321a6f", features = ["render"] }
 bbt-ui-model.workspace = true
 bbt-ui.workspace = true
 bbt-render.workspace = true

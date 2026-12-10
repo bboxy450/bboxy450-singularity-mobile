@@ -61,8 +61,13 @@ ios-sim:
 	  -framework IOSurface -framework Security \
 	  -framework ImageIO -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers \
 	  -o "$(IOS_BUNDLE)/bboxy450-singularity-mobile"
-	@if [ "$(IOS_SIM_DEVICE)" != booted ] || xcrun simctl list devices booted | grep -q Booted; then \
+	@if [ "$(IOS_SIM_INSTALL)" != 0 ] && { [ "$(IOS_SIM_DEVICE)" != booted ] || xcrun simctl list devices booted | grep -q Booted; }; then \
 	  xcrun simctl install "$(IOS_SIM_DEVICE)" "$(IOS_BUNDLE)" && echo "installed in the simulator"; fi
+
+.PHONY: ios-wasm-smoke
+ios-wasm-smoke: IOS_SIM_INSTALL=0
+ios-wasm-smoke: ios-sim
+	python3 scripts/smoke.py ios-wasm
 
 ios-smoke: ios-sim
 	python3 scripts/smoke.py ios

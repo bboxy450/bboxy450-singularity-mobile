@@ -75,6 +75,161 @@ fn reply_within(reader: &mut BufReader<TcpStream>, wait: Duration) -> Result<Val
     serde_json::from_str(&line).map_err(|e| e.to_string())
 }
 
+/// A link chooses an artifact on the currently paired Mac. Its authority comes
+/// from the saved pairing; links never select a host, token, path, or tool grant.
+#[derive(Clone, Debug)]
+pub(crate) struct ArtifactLink {
+    pub(crate) swarm: String,
+    pub(crate) id: String,
+    pub(crate) revision: Option<u64>,
+}
+
+impl ArtifactLink {
+    pub(crate) fn parse(url: &str) -> Option<Self> {
+        let mut parts = url.strip_prefix("bboxy://artifact/")?.split('/');
+        let ulid = |s: &str| {
+            s.len() == 26
+                && s.as_bytes()[0] <= b'7'
+                && s.bytes()
+                    .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+        };
+        let swarm = parts.next()?;
+        let id = parts.next()?;
+        if !ulid(swarm) || !ulid(id) {
+            return None;
+        }
+        let revision = match parts.next() {
+            Some(text) => Some(text.parse::<u64>().ok().filter(|n| *n > 0)?),
+            None => None,
+        };
+        parts.next().is_none().then(|| Self {
+            swarm: swarm.into(),
+            id: id.into(),
+            revision,
+        })
+    }
+}
+
+pub(crate) struct ArtifactWatch {
+    pub(crate) rx: std::sync::mpsc::Receiver<Result<(u64, Vec<u8>), String>>,
+    cancel: std::sync::mpsc::Sender<()>,
+}
+impl Drop for ArtifactWatch {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(());
+    }
+}
+
+impl ArtifactWatch {
+    pub(crate) fn start(pair: Pair, link: ArtifactLink, wake: fn()) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (cancel, stop) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("artifact-revisions".into())
+            .spawn(move || {
+                let mut known = None;
+                let mut root = None;
+                let mut last_error = None;
+                loop {
+                    match read_artifact(&pair, &link, known, root.as_deref()) {
+                        Ok((scope, revision, bytes)) => {
+                            root = Some(scope);
+                            known = Some(revision);
+                            last_error = None;
+                            if !bytes.is_empty() {
+                                if tx.send(Ok((revision, bytes))).is_err() {
+                                    break;
+                                }
+                                wake();
+                            }
+                            if link.revision.is_some() {
+                                break;
+                            }
+                        }
+                        Err(reason) if last_error.as_ref() != Some(&reason) => {
+                            last_error = Some(reason.clone());
+                            if tx.send(Err(reason)).is_err() {
+                                break;
+                            }
+                            wake();
+                        }
+                        Err(_) => {}
+                    }
+                    if !matches!(
+                        stop.recv_timeout(Duration::from_secs(2)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { rx, cancel })
+    }
+}
+
+fn read_artifact(
+    pair: &Pair,
+    link: &ArtifactLink,
+    known: Option<u64>,
+    root: Option<&str>,
+) -> Result<(String, u64, Vec<u8>), String> {
+    use sha2::{Digest, Sha256};
+    let (mut reader, mut stream) = dial(pair)?;
+    request(
+        &mut stream,
+        &json!({"artifact":{"swarm":link.swarm,"id":link.id,
+        "revision":link.revision,"known":known,"root":root}}),
+    )?;
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    (&mut reader)
+        .take(65537)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if line.len() > 65536 || !line.ends_with('\n') {
+        return Err("invalid artifact reply".into());
+    }
+    let header: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let h = &header["artifact"];
+    if let Some(error) = h["error"].as_str().or_else(|| header["error"].as_str()) {
+        return Err(error.into());
+    }
+    let revision = h["revision"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("missing artifact revision")?;
+    let scope = h["root"].as_str().ok_or("missing artifact workspace")?;
+    let digest = h["digest"].as_str().ok_or("missing artifact digest")?;
+    let valid_hash = |v: &str| {
+        v.len() == 64
+            && v.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    let len = h["len"]
+        .as_u64()
+        .filter(|n| *n <= crate::cartridge::MAX_BYTES as u64)
+        .ok_or("artifact length out of bounds")? as usize;
+    if h["id"].as_str() != Some(link.id.as_str())
+        || !valid_hash(scope)
+        || !valid_hash(digest)
+        || root.is_some_and(|r| r != scope)
+        || known.is_some_and(|n| revision < n)
+        || link.revision.is_some_and(|n| n != revision)
+        || (len == 0 && (known != Some(revision) || root != Some(scope)))
+    {
+        return Err("artifact revision or workspace disagrees".into());
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    if len > 0 && format!("{:x}", Sha256::digest(&bytes)) != digest {
+        return Err("artifact digest disagrees".into());
+    }
+    Ok((scope.into(), revision, bytes))
+}
+
 /// Put `bytes` on the Mac and return its path there.
 pub(crate) fn upload(pair: &Pair, kind: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
     let (mut reader, mut stream) = dial(pair)?;

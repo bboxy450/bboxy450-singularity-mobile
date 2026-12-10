@@ -36,6 +36,7 @@ static PAIR_URL: Mutex<Option<String>> = Mutex::new(None);
 
 /// What the platform shell (apps/ios/main.m) reports between frames.
 enum Native {
+    Cartridge(String, Vec<u8>),
     Png(Vec<u8>),
     File(String, Vec<u8>),
     /// A finished recording: 16 kHz mono 16-bit WAV for the Mac to transcribe.
@@ -112,6 +113,16 @@ mod shell {
         }
         // SAFETY: the caller's contract.
         unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+    }
+
+    /// Bytes delivered by Files when the operator opens a WASM document.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_cartridge(name: *const c_char, data: *const u8, len: usize) {
+        // SAFETY: the scene delegate owns the name and file buffer through this call.
+        let name = unsafe { string(name) }.unwrap_or_else(|| "Artifact".into());
+        if len <= crate::cartridge::MAX_BYTES {
+            native(Native::Cartridge(name, unsafe { bytes(data, len) }));
+        }
     }
 
     /// A picked image, as PNG.
@@ -219,6 +230,7 @@ fn run(event_loop: EventLoop<()>) {
     let _ = std::env::set_current_dir(std::env::temp_dir());
     let mut app = App {
         window: None,
+        cartridge: None,
         display: None,
         inbox: Inbox::unpaired(),
         gesture: None,
@@ -243,6 +255,7 @@ struct Display {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     chrome: ChromeRenderer,
+    cartridge: Option<bboxy450_wasm::render::Renderer>,
     ready: bool,
 }
 
@@ -303,6 +316,7 @@ impl Display {
             surface,
             config,
             chrome,
+            cartridge: None,
             ready: false,
         })
     }
@@ -313,27 +327,28 @@ impl Display {
         list: &DrawList,
         over: Option<&DrawList>,
         images: &[Arc<Image>],
+        cartridge: Option<&[bboxy450_wasm::Draw]>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let size = surface_size(window);
         if size.width == 0 || size.height == 0 {
             return Ok(true);
         }
-        let device = &self.chrome.context.device;
+        let device = self.chrome.context.device.clone();
         if self.config.width != size.width || self.config.height != size.height {
             self.config.width = size.width;
             self.config.height = size.height;
-            self.surface.configure(device, &self.config);
+            self.surface.configure(&device, &self.config);
         }
         let texture = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(texture) => texture,
             CurrentSurfaceTexture::Suboptimal(texture) => {
                 drop(texture);
-                self.surface.configure(device, &self.config);
+                self.surface.configure(&device, &self.config);
                 window.request_redraw();
                 return Ok(true);
             }
             CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(device, &self.config);
+                self.surface.configure(&device, &self.config);
                 window.request_redraw();
                 return Ok(true);
             }
@@ -360,7 +375,14 @@ impl Display {
             format: self.config.format,
         };
         self.chrome.begin_frame();
-        self.chrome.draw(list, target(), &mut encoder)?;
+        if let Some(draws) = cartridge {
+            let renderer = self.cartridge.get_or_insert_with(|| bboxy450_wasm::render::Renderer::new(
+                device.clone(), self.chrome.context.queue.clone(), self.config.format));
+            renderer.draw(&view, size.width, size.height, draws, window.scale_factor() as f32);
+            self.chrome.draw_overlay(list, target(), &mut encoder)?;
+        } else {
+            self.chrome.draw(list, target(), &mut encoder)?;
+        }
         if let Some(over) = over.filter(|over| !over.primitives.is_empty()) {
             self.chrome.draw_overlay(over, target(), &mut encoder)?;
         }
@@ -487,7 +509,92 @@ impl Parked {
     }
 }
 
+struct OpenCartridge {
+    name: String,
+    worker: Option<crate::cartridge::Cartridge>,
+    candidate: Option<(u64, crate::cartridge::Cartridge)>,
+    watch: Option<crate::relay::ArtifactWatch>,
+    revision: Option<u64>,
+    message: Option<String>,
+    input: bboxy450_wasm::Input,
+    opened: Instant,
+    previous: Instant,
+    finger: Option<u64>,
+}
+
+impl OpenCartridge {
+    fn new(name: String) -> Self {
+        let now = Instant::now();
+        Self {
+            name,
+            worker: None,
+            candidate: None,
+            watch: None,
+            revision: None,
+            message: None,
+            input: Default::default(),
+            opened: now,
+            previous: now,
+            finger: None,
+        }
+    }
+
+    fn replace(&mut self, revision: u64, bytes: Vec<u8>) {
+        self.candidate = None;
+        match crate::cartridge::Cartridge::open(bytes, wake) {
+            Ok(worker) => {
+                self.candidate = Some((revision, worker));
+                self.message = None;
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+    }
+
+    fn advance(&mut self, screen: Rect) {
+        let update = self
+            .watch
+            .as_ref()
+            .and_then(|watch| watch.rx.try_recv().ok());
+        match update {
+            Some(Ok((revision, bytes))) => self.replace(revision, bytes),
+            Some(Err(error)) => self.message = Some(error),
+            None => {}
+        }
+        let now = Instant::now();
+        self.input.w = screen.w;
+        self.input.h = screen.h;
+        self.input.t = (now - self.opened).as_secs_f64();
+        if let Some((revision, mut candidate)) = self.candidate.take() {
+            if candidate.receive() {
+                if let Some(error) = candidate.error.take() {
+                    self.message = Some(format!("Revision {revision}: {error}"));
+                } else {
+                    self.worker = Some(candidate);
+                    self.revision = Some(revision);
+                    self.message = None;
+                }
+            } else {
+                let mut initial = self.input.clone();
+                initial.tap = false;
+                candidate.step(0., &initial);
+                self.candidate = Some((revision, candidate));
+            }
+        }
+        if let Some(active) = self.worker.as_mut() {
+            active.receive();
+            if let Some(reason) = &active.error {
+                self.message = Some(reason.clone());
+            }
+            if active.step((now - self.previous).as_secs_f32().min(0.1), &self.input) {
+                self.previous = now;
+                self.input.tap = false;
+            }
+        }
+    }
+}
+
 struct App {
+    cartridge: Option<OpenCartridge>,
     window: Option<Arc<Window>>,
     display: Option<Display>,
     inbox: Inbox,
@@ -850,6 +957,12 @@ impl App {
         let events: Vec<Native> = std::mem::take(&mut *NATIVE.lock().unwrap());
         for event in events {
             match event {
+                Native::Cartridge(name, bytes) => {
+                    self.stop_scrolling();
+                    let mut cart=OpenCartridge::new(name);
+                    cart.replace(1, bytes);
+                    self.cartridge=Some(cart);
+                }
                 Native::Keyboard(height) => self.keyboard = height,
                 Native::VoiceEnded(error) => {
                     self.recording = false;
@@ -914,7 +1027,7 @@ impl App {
         if let Some(id) = self.inbox.open.take() {
             self.open_seat(id);
         }
-        let want_ime = match &mut self.seat {
+        let want_ime = self.cartridge.is_none() && match &mut self.seat {
             Some(seat) => {
                 seat.drain();
                 seat.shot.keyboard
@@ -958,6 +1071,7 @@ impl App {
 
     /// Make `mac` the open Mac; the one that was open is parked first in the list.
     fn open_mac(&mut self, mac: Parked) {
+        if self.cartridge.as_ref().is_some_and(|cart|cart.watch.is_some()) {self.cartridge=None;}
         self.close_seat();
         let dark = self.inbox.dark;
         let before = std::mem::replace(&mut self.inbox, mac.inbox);
@@ -1024,13 +1138,25 @@ impl App {
             }
         }
         if let Some(url) = PAIR_URL.lock().unwrap().take() {
-            match Pair::from_url(&url) {
+            if let Some(address)=crate::relay::ArtifactLink::parse(&url) {
+                let mut cart=OpenCartridge::new(address.id.clone());
+                self.stop_scrolling();
+                match self.pair.clone() {
+                    Some(pair) => match crate::relay::ArtifactWatch::start(pair,address,wake) {
+                        Ok(watch) => cart.watch=Some(watch),
+                        Err(reason) => cart.message=Some(reason.to_string()),
+                    },
+                    None => cart.message=Some("Pair with the Mac that owns this artifact".into()),
+                }
+                self.cartridge=Some(cart);
+                if let Some(window)=&self.window {window.request_redraw();}
+            } else {match Pair::from_url(&url) {
                 Some(pair) => {
                     report(&format!("BBOXY_PAIRED {}", pair.host));
                     self.pair_with(pair);
                 }
                 None => report("BBOXY_PAIR_ERROR not a bboxy pairing link"),
-            }
+            }}
         }
         let mut changed = false;
         if let Some(index) = self.inbox.switch.take()
@@ -1082,6 +1208,31 @@ impl App {
     }
 
     fn touch(&mut self, window: &Window, touch: Touch) {
+        if let Some(cart) = self.cartridge.as_mut() {
+            let (_,safe,scale) = viewport(window);
+            let x = touch.location.x as f32 / scale;
+            let y = touch.location.y as f32 / scale;
+            if touch.phase == TouchPhase::Started {
+                if cart.finger.is_some() { return; }
+                if x < safe.x + 80. && y >= safe.y && y < safe.y + BAR {
+                    self.cartridge = None;
+                    self.pump();
+                    return;
+                }
+                cart.finger = Some(touch.id);
+                cart.input.down = true;
+                cart.input.tap = true;
+            }
+            if cart.finger != Some(touch.id) { return; }
+            cart.input.x = x;
+            cart.input.y = y;
+            if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                cart.input.down = false;
+                cart.finger = None;
+            }
+            window.request_redraw();
+            return;
+        }
         if self.seat.is_some() {
             return self.seat_touch(window, touch);
         }
@@ -1203,6 +1354,25 @@ impl ApplicationHandler for App {
                 window.request_redraw()
             }
             WindowEvent::Touch(touch) if self.display.is_some() => self.touch(&window, touch),
+            WindowEvent::KeyboardInput { event, .. } if self.cartridge.is_some() => {
+                let cart = self.cartridge.as_mut().unwrap();
+                use bboxy450_wasm::key;
+                let code = match event.logical_key {
+                    Key::Named(NamedKey::Enter) => Some(key::ENTER),
+                    Key::Named(NamedKey::ArrowLeft) => Some(key::LEFT),
+                    Key::Named(NamedKey::ArrowRight) => Some(key::RIGHT),
+                    Key::Named(NamedKey::ArrowUp) => Some(key::UP),
+                    Key::Named(NamedKey::ArrowDown) => Some(key::DOWN),
+                    Key::Named(NamedKey::Escape) => Some(key::ESCAPE),
+                    Key::Character(ref ch) if ch.len()==1 && ch.is_ascii() => Some(ch.as_bytes()[0].to_ascii_lowercase() as u32),
+                    _ => None,
+                };
+                if let Some(code)=code {
+                    if event.state == ElementState::Pressed { cart.input.keys.insert(code); }
+                    else { cart.input.keys.remove(&code); }
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(_)) if self.cartridge.is_some() => {}
             WindowEvent::Ime(Ime::Commit(text)) => {
                 match &self.seat {
                     Some(seat) => seat.send(seat::Input::Insert(text)),
@@ -1247,22 +1417,31 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let (screen, safe, _) = viewport(&window);
-                let drawn = match self.seat_screen(screen, safe) {
+                let drawn = if let Some(cart) = self.cartridge.as_mut() {
+                    cart.advance(screen);
+                    let palette=Palette::of(self.inbox.dark);
+                    let mut bar=DrawList::default();
+                    bar.rect(Rect::new(safe.x,safe.y,safe.w,BAR), 0., palette.back);
+                    bar_label(&mut bar,[safe.x+12.,safe.y+8.],"‹ Back",16.,600,palette.accent);
+                    let label=cart.message.as_deref().unwrap_or(&cart.name);
+                    bar_label(&mut bar,[safe.x+84.,safe.y+8.],label,15.,500,palette.accent);
+                    self.display.as_mut().unwrap().draw(&window,&bar,None,&[],Some(cart.worker.as_ref().map_or(&[],|w| w.picture.as_slice())))
+                } else { match self.seat_screen(screen, safe) {
                     Some(layout) => {
                         let images = self.seat.as_ref().map_or(&[][..], |s| &s.shot.images[..]);
                         let Some(display) = &mut self.display else {
                             return;
                         };
-                        display.draw(&window, &layout.list, Some(&layout.over), images)
+                        display.draw(&window, &layout.list, Some(&layout.over), images, None)
                     }
                     None => {
                         let frame = self.inbox.layout(screen, safe);
                         let Some(display) = &mut self.display else {
                             return;
                         };
-                        display.draw(&window, &frame.draw, None, &[])
+                        display.draw(&window, &frame.draw, None, &[], None)
                     }
-                };
+                }};
                 match drawn {
                     Ok(true) => {}
                     Ok(false) => {
