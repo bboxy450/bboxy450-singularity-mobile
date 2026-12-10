@@ -1999,10 +1999,16 @@ impl Inbox {
                     body_height: Some(CONTROL),
                     ..Default::default()
                 };
-                if let Ok(layout) = composer
-                    .element_for_recipient(ui_ctx, width, &self.metrics)
-                    .and_then(|view| view.layout(Rect::new(x, y, width, 0.), ui_ctx, &self.metrics))
-                    && let Ok(regions) = composer::Regions::new(&layout)
+                if let Ok(layout) = bboxy450_harness::frontends::gui::face::message_input(
+                    &composer,
+                    ui_ctx,
+                    width,
+                    &self.metrics,
+                )
+                .and_then(|view| {
+                    view.layout(Rect::new(x, y, width, 0.), ui_ctx, &self.metrics)
+                        .map_err(str::to_owned)
+                }) && let Ok(regions) = composer::Regions::new(&layout)
                 {
                     paint_at(&layout, ui_ctx, [0., 0.], &mut draw);
                     above.push((regions.send_rect(), Action::Send));
