@@ -112,3 +112,4 @@ commit and the TestFlight state you saw.
 | 2026-12-08 | 0.1.0 (19) | f89f5d5 | Uploaded (`EXPORT SUCCEEDED`, exit 0). Apple reported processing at 18:04 PST. |
 | 2026-12-09 | 0.1.0 (23) | b1e7426 | Uploaded (\`EXPORT SUCCEEDED\`, exit 0). |
 | 2026-12-09 | 0.1.0 (25) | d5f00a2 | Uploaded (`EXPORT SUCCEEDED`, exit 0). |
+| 2026-12-09 | 0.1.0 (27) | 2bae027 | Uploaded (`EXPORT SUCCEEDED`, exit 0). |
