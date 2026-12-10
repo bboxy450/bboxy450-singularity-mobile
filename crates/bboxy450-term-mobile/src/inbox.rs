@@ -10,6 +10,7 @@ use bbt_ui::{
     components as c,
     modules::{
         accordion::Accordion,
+        composer,
         seat_row::{SeatRow, named as name_node},
         stream_dock::{Author, Entry, Message, StreamDock, WorkItem},
         swarm_card::SwarmCard,
@@ -1074,7 +1075,12 @@ impl Inbox {
 
     /// The active swarm's name, as its card shows it.
     fn active_name(&self) -> Option<String> {
-        let id = self.active.as_deref()?;
+        self.active
+            .as_deref()
+            .map(|id| self.swarm_name(id).to_owned())
+    }
+
+    fn swarm_name(&self, id: &str) -> &str {
         let listed = self.swarms.iter().flatten().find(|s| s.id == id);
         let folder = listed
             .and_then(|s| s.cwd.as_deref())
@@ -1087,8 +1093,7 @@ impl Inbox {
         .into_iter()
         .flatten()
         .find(|name| !name.is_empty())
-        .map(str::to_owned)
-        .or_else(|| Some("Swarm".into()))
+        .unwrap_or("Swarm")
     }
 
     /// Keep an active swarm while there is one: the first with seats, else the first.
@@ -1936,55 +1941,78 @@ impl Inbox {
         let mut controls = Vec::new();
         let mut holds = Vec::new();
         let mut above = Vec::new();
-        // The field stays above the keyboard.
-        if let Some(to) = &self.compose {
-            let rename = matches!(to, Compose::RenameSwarm(_));
-            let bar = Rect::new(x, y, width, CONTROL);
-            let button_width = if rename { 86. } else { 68. };
-            let send = Rect::new(bar.right() - button_width, bar.y, button_width, bar.h);
-            let cancel = Rect::new(send.x - 92., bar.y, 84., bar.h);
-            let field_right = if rename { cancel.x } else { send.x };
-            let input = Rect::new(bar.x, bar.y, (field_right - bar.x - 8.).max(0.), bar.h);
-            let draft = self.drafts.get(&to.key()).filter(|draft| !draft.is_empty());
-            let field = draft.cloned().unwrap_or_else(|| match to {
-                Compose::Seat(seat) => format!(
-                    "Message {}",
-                    self.seat(seat).map_or("seat", |s| s.name.as_str())
-                ),
-                Compose::Swarm(_) => format!(
-                    "Message {}",
-                    self.active_name().unwrap_or_else(|| "swarm".into())
-                ),
-                Compose::RenameSwarm(_) => "New swarm name".into(),
-            });
-            let buttons = [
-                (input, field.as_str(), palette.focus),
-                (send, if rename { "Rename" } else { "Send" }, choice),
-            ];
-            above.push((send, Action::Send));
-            if rename {
-                above.push((cancel, Action::CancelDraft));
+        // The composer is outside the scrolling list and stays above the keyboard.
+        match &self.compose {
+            Some(to @ Compose::RenameSwarm(_)) => {
+                let bar = Rect::new(x, y, width, CONTROL);
+                let rename = Rect::new(bar.right() - 86., bar.y, 86., bar.h);
+                let cancel = Rect::new(rename.x - 92., bar.y, 84., bar.h);
+                let input = Rect::new(bar.x, bar.y, (cancel.x - bar.x - 8.).max(0.), bar.h);
+                let title = self
+                    .drafts
+                    .get(&to.key())
+                    .filter(|draft| !draft.is_empty())
+                    .map_or("New swarm name", String::as_str);
+                above.extend([(rename, Action::Send), (cancel, Action::CancelDraft)]);
+                for (bounds, title, fill) in [
+                    (input, title, palette.focus),
+                    (rename, "Rename", choice),
+                    (cancel, "Cancel", choice),
+                ] {
+                    draw.rect(bounds, 8., fill);
+                    self.label(
+                        &mut draw,
+                        Rect::new(
+                            bounds.x + 12.,
+                            bounds.y + 11.,
+                            (bounds.w - 24.).max(0.),
+                            22.,
+                        ),
+                        title,
+                        15.,
+                        600,
+                        accent,
+                    );
+                }
+                y += CONTROL + GAP;
             }
-            for (bounds, title, fill) in buttons
-                .into_iter()
-                .chain(rename.then_some((cancel, "Cancel", choice)))
-            {
-                draw.rect(bounds, 8., fill);
-                self.label(
-                    &mut draw,
-                    Rect::new(
-                        bounds.x + 12.,
-                        bounds.y + 11.,
-                        (bounds.w - 24.).max(0.),
-                        22.,
-                    ),
-                    title,
-                    15.,
-                    600,
-                    accent,
-                );
+            Some(to @ (Compose::Seat(id) | Compose::Swarm(id))) => {
+                let (kind, label) = if matches!(to, Compose::Seat(_)) {
+                    ("seat", self.seat(id).map_or("seat", |s| s.name.as_str()))
+                } else {
+                    ("swarm", self.swarm_name(id))
+                };
+                let text = self.drafts.get(&to.key()).cloned().unwrap_or_default();
+                let caret = text.encode_utf16().count();
+                let composer = composer::Composer {
+                    to: vec![composer::Address {
+                        kind: kind.into(),
+                        label: label.into(),
+                        ..Default::default()
+                    }],
+                    text,
+                    focus: true,
+                    edit: Some(c::Edit {
+                        caret: Some(caret),
+                        ..Default::default()
+                    }),
+                    body_height: Some(CONTROL),
+                    ..Default::default()
+                };
+                if let Ok(layout) = composer
+                    .element_for_recipient(ui_ctx, width, &self.metrics)
+                    .and_then(|view| view.layout(Rect::new(x, y, width, 0.), ui_ctx, &self.metrics))
+                    && let Ok(regions) = composer::Regions::new(&layout)
+                {
+                    paint_at(&layout, ui_ctx, [0., 0.], &mut draw);
+                    above.push((regions.send_rect(), Action::Send));
+                    if let Some(cancel) = regions.cancel_rect() {
+                        above.push((cancel, Action::CancelDraft));
+                    }
+                    y += layout.rect.h + GAP;
+                }
             }
-            y += CONTROL + GAP;
+            None => {}
         }
         let clip = Rect::new(x, y, width, (safe.bottom() - y - 8.).max(0.));
         // The same geometry sets the scroll range, paint and hit targets.
@@ -2681,13 +2709,47 @@ mod tests {
         assert!(pick(&mut inbox, "Message").is_none());
         assert!(inbox.editing() && inbox.sheet.is_none());
         let frame = inbox.layout(SCREEN, SAFE);
-        assert!(labels(&frame).contains(&"Message corvin"));
+        let composer_text = |frame: &Frame| {
+            frame
+                .draw
+                .primitives
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    Prim::Text { text, origin, .. } if origin[1] < frame.clip.y => {
+                        Some(text.as_ref())
+                    }
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        assert!(composer_text(&frame).contains("Message corvin"));
+        assert!(labels(&frame).contains(&"To"));
+        for (rect, _) in &frame.bar {
+            assert!(rect.y >= SAFE.y && rect.bottom() <= frame.clip.y);
+            assert!(rect.h >= 44., "composer touch target is at least 44pt");
+        }
+        assert_eq!(frame.bar.len(), 2, "Send and Cancel");
+        let short_field_height = frame.clip.y;
+        inbox.type_text(&"keeps the same composer height ".repeat(24));
+        let wrapped = inbox.layout(SCREEN, SAFE);
+        wrapped.draw.validate().unwrap();
+        assert_eq!(wrapped.clip.y, short_field_height);
+        let (cancel, _) = wrapped
+            .bar
+            .iter()
+            .find(|(_, action)| matches!(action, Action::CancelDraft))
+            .unwrap();
+        inbox.act(wrapped.hit([cancel.x + 4., cancel.y + 4.]).unwrap());
+        assert!(!inbox.editing());
+        assert!(inbox.outbox.is_empty());
+        inbox.act(Action::Menu(Step::Seat { seat: "A2".into() }));
+        assert!(pick(&mut inbox, "Message").is_none());
         inbox.type_text("stop and summarise");
         inbox.type_text("!");
         inbox.backspace();
         let frame = inbox.layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
-        assert!(labels(&frame).contains(&"stop and summarise"));
+        assert!(composer_text(&frame).contains("stop and summarise"));
         let (send, _) = frame.bar.first().expect("a send button");
         inbox.act(frame.hit([send.x + 4., send.y + 4.]).unwrap());
         assert!(matches!(
