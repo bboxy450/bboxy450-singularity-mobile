@@ -19,7 +19,8 @@ use crate::scroll::Momentum;
 use bboxy450_harness::frontends::gui::{
     anim::Clock,
     attachments::Intake,
-    bridge::Bridge,
+    bridge::{Bridge, Retained},
+    model::Transcript,
     view::{Action, HarnessView},
 };
 use bboxy450_harness::protocol::Op;
@@ -31,7 +32,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// About two phone pages of transcript.
+/// Normal live attach and the first, bounded read of an idle seat.
 const CATCH_UP_ITEMS: u32 = 20;
 
 pub(crate) enum Input {
@@ -84,6 +85,7 @@ impl SeatView {
     pub(crate) fn open(
         pair: Pair,
         seat: String,
+        idle: bool,
         dir: &Path,
         size: [f32; 2],
         dark: bool,
@@ -96,7 +98,7 @@ impl SeatView {
         let (out, own) = (latest.clone(), tx.clone());
         std::thread::Builder::new()
             .name("bboxy-seat".into())
-            .spawn(move || run(relay, pair, rx, own, out, size, dark, wake,
+            .spawn(move || run(relay, pair, idle, rx, own, out, size, dark, wake,
                 #[cfg(target_os = "ios")]
                 swarm,
             ))?;
@@ -136,10 +138,49 @@ fn send_draft(view: &mut HarnessView, bridge: &Bridge) {
     view.activate(Action::Send, bridge);
 }
 
+/// The sparse replay keeps every turn boundary, even when tool items push the
+/// conversation out of the tail. Resume before the older of the last two user
+/// turns if either contains a gap. The ordinary bridge joins that suffix to live.
+async fn recent_history(socket: &Path, start: &mut Option<Transcript>) -> Option<Transcript> {
+    use bboxy450_harness::{
+        frontends::gui::model::Effect,
+        gateway::unix::UnixClient,
+        protocol::{Event, TurnOrigin},
+    };
+    let (_client, mut replay) = UnixClient::discover(socket, None, false, false).await.ok()?;
+    let hello = replay.hello();
+    let head = hello.head;
+    let mut model = Transcript::default();
+    model.hello(hello.meta.session, hello.epoch);
+    *start = Some(model.clone());
+    let mut recent = std::collections::VecDeque::with_capacity(2);
+    let mut last_omitted = 0;
+    while model.cursor < head {
+        let event = replay.recv().await?;
+        if let Some(seq) = event.seq
+            && seq.0 > model.cursor.0.saturating_add(1)
+        {
+            last_omitted = seq.0 - 1;
+        }
+        if matches!(event.event, Event::TurnStarted { origin: None | Some(TurnOrigin::User), .. }) {
+            if recent.len() == 2 {
+                recent.pop_front();
+            }
+            recent.push_back(model.clone());
+        }
+        if model.apply(&event) != Effect::None || model.closed {
+            return None;
+        }
+    }
+    let before_turns = recent.pop_front().or_else(|| start.take())?;
+    Some(if last_omitted > before_turns.cursor.0 { before_turns } else { model })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     relay: Relay,
     pair: Pair,
+    idle: bool,
     rx: Receiver<Input>,
     own: Sender<Input>,
     out: Arc<Mutex<Option<Shot>>>,
@@ -153,11 +194,29 @@ fn run(
     let mut bridge = Bridge::new(Arc::new(Signal(Mutex::new(own.clone()))));
     let mut view = HarnessView::default();
     view.anim = Clock::live(false);
-    // Catch-up: a reopened seat shows its last two pages of items, not the whole log.
     bboxy450_harness::gateway::unix::UnixClient::set_catch_up(CATCH_UP_ITEMS);
     #[cfg(target_os = "ios")]
     bridge.set_image_preparation(Some(crate::mobile::inline::preparation(swarm)));
-    bridge.connect(relay.socket.clone(), None);
+    let history = if idle {
+        bbt_rt::handle().block_on(async {
+            let mut start = None;
+            // On a slow link, let the live bridge continue streaming immediately
+            // from the known session start instead of accepting an incomplete tail.
+            tokio::time::timeout(Duration::from_secs(4), recent_history(&relay.socket, &mut start))
+                .await
+                .unwrap_or(start)
+        })
+    } else {
+        None
+    };
+    if let Some(transcript) = history {
+        bridge.reattach(relay.socket.clone(), Retained {
+            transcript: Arc::new(transcript),
+            prepared: None,
+        });
+    } else {
+        bridge.connect(relay.socket.clone(), None);
+    }
     view.invalidate();
     let started = Instant::now();
     let mut keyboard = false;

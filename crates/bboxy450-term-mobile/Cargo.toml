@@ -31,6 +31,7 @@ libc = "0.2"
 # The seat screen is bboxy450-harness's own GUI frontend.
 bboxy450-harness.workspace = true
 bbt-rt.workspace = true
+tokio = { version = "1", features = ["time"] }
 pollster = "0.4"
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "wgsl"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "android-native-activity"] }

@@ -104,6 +104,10 @@ impl Seat {
         }
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(self.activity(), Activity::Idle)
+    }
+
     /// The seat as the desktop sidebar draws it.
     fn row(&self) -> SeatRow {
         let mut row = SeatRow::new(self.id.clone(), self.name.clone(), self.harness.clone());

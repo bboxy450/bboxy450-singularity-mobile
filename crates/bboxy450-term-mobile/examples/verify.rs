@@ -322,6 +322,51 @@ macro_rules! inline_frames {
 inline_frames!(InlineFrames, false);
 inline_frames!(BrokenInlineFrames, true);
 
+// Each turn boundary advances the two-turn window. A resumed suffix covers
+// both turns only if its cursor precedes every omitted item in that window.
+macro_rules! recent_chat {
+    ($name:ident, $skip_repair:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    previous_gap: bool = false;
+                    current_gap: bool = false;
+                    missing: bool = false;
+                }
+                events { UserTurn; OmitItems; Open; }
+                on UserTurn {
+                    case advance when true => {
+                        set previous_gap = current_gap;
+                        set current_gap = false;
+                        preserve missing;
+                    }
+                }
+                on OmitItems {
+                    case omitted when true => {
+                        set current_gap = true;
+                        preserve previous_gap, missing;
+                    }
+                }
+                on Open {
+                    case rewind when (previous_gap || current_gap) && !$skip_repair => {
+                        set previous_gap = false;
+                        set current_gap = false;
+                        preserve missing;
+                    }
+                    case resume when !(previous_gap || current_gap) || $skip_repair => {
+                        set missing = missing || previous_gap || current_gap;
+                        preserve previous_gap, current_gap;
+                    }
+                }
+                #[invariant(id = "RECENT-CHAT")]
+                fn attach_includes_both_recent_turns() { !missing }
+            }
+        }
+    }
+}
+recent_chat!(RecentChat, false);
+recent_chat!(BrokenRecentChat, true);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -344,6 +389,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(BrokenDraftPaste::model(), "safety", root, &mut manifest)?;
     export(InlineFrames::model(), "pass", root, &mut manifest)?;
     export(BrokenInlineFrames::model(), "safety", root, &mut manifest)?;
+    export(RecentChat::model(), "pass", root, &mut manifest)?;
+    export(BrokenRecentChat::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }

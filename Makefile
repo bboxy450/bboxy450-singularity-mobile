@@ -25,6 +25,7 @@ help:
 	  'make ios-sim                   Build and install the Simulator app when a device is booted' \
 	  '  IOS_SIM_PROFILE=release IOS_SIM_DEVICE=<udid> builds for native profiling' \
 	  'make ios-smoke                 Boot, launch and capture the iOS Simulator' \
+	  'make ios-history-smoke         Open a completed chat with its recent exchanges' \
 	  'make ios-paste-smoke           Check touch and hardware-key paste on an iPhone simulator' \
 	  'make ios-archive [BUILD=n]     Build the device app into target/ios/*.xcarchive' \
 	  'make ios-ipa                   Sign the archive into an App Store IPA (no upload)' \
@@ -73,6 +74,11 @@ ios-wasm-smoke: ios-sim
 ios-paste-smoke: IOS_SIM_INSTALL=0
 ios-paste-smoke: ios-sim
 	python3 scripts/smoke.py ios-paste
+
+.PHONY: ios-history-smoke
+ios-history-smoke: IOS_SIM_INSTALL=0
+ios-history-smoke: ios-sim
+	python3 scripts/smoke.py ios-history
 
 ios-smoke: ios-sim
 	python3 scripts/smoke.py ios

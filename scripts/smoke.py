@@ -323,7 +323,13 @@ def paste_door(udid):
                     replies.append(message["answer"]["reply"])
                     self.wfile.write(b'{"done":{"item":"draft"}}\n')
 
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Door) as server:
+    with paired_simulator(udid, token, Door):
+        yield replies
+
+
+@contextmanager
+def paired_simulator(udid, token, handler):
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler) as server:
         server.daemon_threads = True
         container = Path(output(*IOS, "get_app_container", udid, APP, "data").decode().strip())
         docs = container / "Documents"
@@ -334,7 +340,7 @@ def paste_door(udid):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield replies
+            yield
         finally:
             server.shutdown()
             thread.join()
@@ -396,8 +402,8 @@ def ios_paste(udid, replies):
     print(f"iOS touch Paste and Command-V inserted into the focused draft: {path}")
 
 
-def ios(wasm=False, paste=False):
-    name = NAME + "-wasm" if wasm else NAME + "-paste" if paste else NAME
+def ios(wasm=False, paste=False, history=False):
+    name = NAME + ("-wasm" if wasm else "-paste" if paste else "-history" if history else "")
     runtimes = json.loads(output(*IOS, "list", "-j", "runtimes"))["runtimes"]
     candidates = [
         r for r in runtimes
@@ -427,7 +433,7 @@ def ios(wasm=False, paste=False):
         run(*IOS, "boot", udid)
     try:
         run(*IOS, "bootstatus", udid, timeout=240)
-        if paste:
+        if paste or history:
             run(*IOS, "ui", udid, "appearance", "dark")
         run(*IOS, "install", udid, ROOT / "apps/ios/bboxy450-singularity-mobile.app", timeout=150)
         env = os.environ.copy()
@@ -438,7 +444,12 @@ def ios(wasm=False, paste=False):
             document.write_bytes((ROOT / "crates/bboxy450-term-mobile/tests/sky.wasm").read_bytes())
             env["SIMCTL_CHILD_BBOXY_OPEN_WASM_FIXTURE"] = document.name
         log = OUT / f"ios{name.removeprefix(NAME)}.log"
-        with (paste_door(udid) if paste else nullcontext()) as replies, log.open("wb") as writer:
+        fixture = paste_door(udid) if paste else nullcontext()
+        if history:
+            import finished_chat
+            env["SIMCTL_CHILD_BBOXY_OPEN_SEAT"] = finished_chat.NAME
+            fixture = finished_chat.door(udid, paired_simulator)
+        with fixture as replies, log.open("wb") as writer:
             app = subprocess.Popen(
                 [*IOS, "launch", "--console", "--terminate-running-process", udid, APP],
                 stdout=writer, stderr=subprocess.STDOUT, env=env,
@@ -457,6 +468,8 @@ def ios(wasm=False, paste=False):
                     until("WASM sky on the iOS Metal surface", rendered, seconds=90, process=app)
                     print(f"iOS WASM document rendered red at nine screen positions in {path}")
                     paired_artifact_smoke(udid, document)
+                elif history:
+                    finished_chat.check(udid, replies, sys.modules[__name__])
                 elif paste:
                     ios_paste(udid, replies)
                 else:
@@ -466,7 +479,7 @@ def ios(wasm=False, paste=False):
     finally:
         if not already_booted:
             run(*IOS, "shutdown", udid)
-        if paste and not matches:
+        if (paste or history) and not matches:
             run(*IOS, "delete", udid)
 
 
@@ -557,4 +570,4 @@ if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda signum, _: sys.exit(128 + signum))
     {"ios": ios, "ios-wasm": lambda: ios(wasm=True),
-     "ios-paste": lambda: ios(paste=True), "android": android}[sys.argv[1]]()
+     "ios-history": lambda: ios(history=True), "ios-paste": lambda: ios(paste=True), "android": android}[sys.argv[1]]()

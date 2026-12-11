@@ -811,7 +811,8 @@ impl App {
         self.notice = None;
         #[cfg(target_os = "ios")]
         let swarm = self.inbox.seat(&id).map_or_else(String::new, |seat| seat.swarm.clone());
-        match SeatView::open(pair, id, &std::env::temp_dir(), size, self.inbox.dark, wake,
+        let idle = self.inbox.seat(&id).is_some_and(|seat| seat.is_idle());
+        match SeatView::open(pair, id, idle, &std::env::temp_dir(), size, self.inbox.dark, wake,
             #[cfg(target_os = "ios")]
             swarm,
         ) {

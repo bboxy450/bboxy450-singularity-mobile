@@ -5,10 +5,22 @@
 // Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
 //! One worker runs a mobile artifact. The window consumes completed frames.
-use bboxy450_wasm::{Cart, Draw, Input, Limits};
+use bboxy450_wasm::{Cart, Draw, Error, Input, Limits};
+use std::time::{Duration, Instant};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 pub(crate) const MAX_BYTES: usize = 16 << 20;
+
+// Pulley builds each new scene on this worker. A cold frame on a phone can
+// exceed the desktop display budget, especially when iOS deschedules the app.
+const PHONE_CALL_BUDGET: Duration = Duration::from_secs(8);
+
+fn call_error(stage: &str, error: Error) -> String {
+    match error {
+        Error::Timeout => format!("{stage} exceeded {} seconds", PHONE_CALL_BUDGET.as_secs()),
+        other => format!("{stage}: {other}"),
+    }
+}
 
 pub(crate) struct Cartridge {
     step: SyncSender<(f32, Input)>,
@@ -28,22 +40,37 @@ impl Cartridge {
         std::thread::Builder::new()
             .name("artifact-frame".into())
             .spawn(move || {
-                let mut cart = match Cart::new(&bytes, &[], Limits::display_worker()).and_then(|mut cart| {
-                    cart.init()?;
-                    Ok(cart)
-                }) {
+                let limits = Limits { call: PHONE_CALL_BUDGET, ..Limits::display_worker() };
+                let start = Instant::now();
+                let mut cart = match Cart::new(&bytes, &[], limits)
+                    .map_err(|error| call_error("Loading cartridge", error))
+                    .and_then(|mut cart| {
+                        cart.init().map_err(|error| call_error("Initialization", error))?;
+                        Ok(cart)
+                    }) {
                     Ok(cart) => cart,
                     Err(reason) => {
-                        let _ = completed.send(Err(reason.to_string()));
+                        let _ = completed.send(Err(reason));
                         wake();
                         return;
                     }
                 };
+                let mut first = true;
                 for (dt, input) in requests {
+                    let stage = if first { "First frame" } else { "Frame" };
+                    let frame_start = Instant::now();
+                    if first && std::env::var_os("BBOXY_TRACE_CARTRIDGE").is_some() {
+                        eprintln!("BBOXY_FIRST_FRAME pid={}", std::process::id());
+                    }
                     let frame = cart
                         .frame(dt, &input)
                         .map(<[Draw]>::to_vec)
-                        .map_err(|e| e.to_string());
+                        .map_err(|error| call_error(stage, error));
+                    if first && std::env::var_os("BBOXY_TRACE_CARTRIDGE").is_some() && frame.is_ok() {
+                        eprintln!("BBOXY_CARTRIDGE_READY startup_ms={} first_frame_ms={}",
+                            start.elapsed().as_millis(), frame_start.elapsed().as_millis());
+                    }
+                    first = false;
                     let failed = frame.is_err();
                     if completed.send(frame).is_err() {
                         break;
