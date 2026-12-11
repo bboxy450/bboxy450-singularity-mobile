@@ -13,6 +13,8 @@ The seat screen runs the GUI frontend of
 [bboxy450-harness](https://github.com/bboxy450/bboxy450-harness) unchanged, and its
 driver (`crates/bboxy450-term-mobile/src/seat.rs`) is adapted from bboxy450-term
 `crates/bboxy450-term/src/rich_pane.rs`.
+The iPhone transcript's WASM texture composition is adapted from
+bboxy450-term `crates/bboxy450-term/src/gpu.rs`.
 The Inbox uses the shared UI kit from bboxy450-term. Its native text metrics
 cache is adapted from bboxy450-term's `crates/bboxy450-term/src/scene.rs`. The pin workflow was
 inspired by its `make bump-harness` target and `scripts/bump-harness.py`.

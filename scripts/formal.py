@@ -24,7 +24,8 @@ spec.loader.exec_module(formal)
 expected = {"InboxLifecycle": "pass", "BrokenSurfaceRetention": "safety",
             "ScrollLifecycle": "pass", "BrokenScrollTouchCancellation": "safety",
             "DocumentFrames": "pass", "BrokenDocumentFrames": "safety",
-             "DraftPaste": "pass", "BrokenDraftPaste": "safety"}
+             "DraftPaste": "pass", "BrokenDraftPaste": "safety",
+             "InlineFrames": "pass", "BrokenInlineFrames": "safety"}
 
 
 def run():

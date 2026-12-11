@@ -6,9 +6,10 @@
 
 [[crate]]
 name = "bboxy450-term-mobile"
-models = ["InboxLifecycle", "BrokenSurfaceRetention", "ScrollLifecycle", "BrokenScrollTouchCancellation", "DocumentFrames", "BrokenDocumentFrames", "DraftPaste", "BrokenDraftPaste"]
-source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs", "crates/bboxy450-term-mobile/src/link.rs", "crates/bboxy450-term-mobile/src/relay.rs", "crates/bboxy450-term-mobile/src/seat.rs", "crates/bboxy450-term-mobile/src/scroll.rs", "crates/bboxy450-term-mobile/src/document.rs", "apps/ios/TaskDocument.h", "apps/ios/main.m"]
+models = ["InboxLifecycle", "BrokenSurfaceRetention", "ScrollLifecycle", "BrokenScrollTouchCancellation", "DocumentFrames", "BrokenDocumentFrames", "DraftPaste", "BrokenDraftPaste", "InlineFrames", "BrokenInlineFrames"]
+source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs", "crates/bboxy450-term-mobile/src/link.rs", "crates/bboxy450-term-mobile/src/relay.rs", "crates/bboxy450-term-mobile/src/seat.rs", "crates/bboxy450-term-mobile/src/scroll.rs", "crates/bboxy450-term-mobile/src/document.rs", "apps/ios/TaskDocument.h", "apps/ios/main.m", "crates/bboxy450-term-mobile/src/mobile_inline.rs"]
 implementation_only = [
+  "InlineFrames abstracts one in-flight completion by whether its receiver belongs to the visible entry. Leaving drops that receiver, including on seat changes. Other entries, geometry, network timings and Metal paint are implementation checks.",
   "DraftPaste follows one UIKit item-provider completion across any number of focus changes (including returning to the same draft). The main thread owns focus and Rust drains deliveries on its event loop. No completion is assumed if the provider fails. Pasteboard access, actual editor hit-testing and input routing are implementation checks.",
   "DocumentFrames abstracts unique document generations by whether the reply names the current sheet. UIKit main-queue delivery, Markdown, Metal pixels, touch and dismissal are exercised by the iOS task-document smoke.",
   "UI kit layout and GPU output, actual platform lifecycle callbacks, touch coordinate conversion and IME",

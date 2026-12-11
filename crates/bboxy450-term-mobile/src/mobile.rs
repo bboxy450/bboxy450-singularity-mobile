@@ -4,6 +4,10 @@
 // Credit copied, adapted and translated reuse accurately; independent inspiration credit requested.
 // Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
+#[cfg(target_os = "ios")]
+#[path = "mobile_inline.rs"]
+pub(crate) mod inline;
+
 use crate::inbox::{Inbox, Palette};
 use crate::link::{Link, Pair};
 use crate::scroll::{DragSpeed, Momentum};
@@ -270,6 +274,8 @@ fn run(event_loop: EventLoop<()>) {
         auto_open: std::env::var("BBOXY_OPEN_SEAT").ok(),
         scroll_end: std::env::var_os("BBOXY_SCROLL_END").is_some(),
         seat: None,
+        #[cfg(target_os = "ios")]
+        inline: inline::Cartridges::default(),
         keyboard: 0.,
         recording: false,
         notice: None,
@@ -571,6 +577,24 @@ impl OpenCartridge {
         }
     }
 
+    fn key(&mut self, logical_key: Key, state: ElementState) {
+        use bboxy450_wasm::key;
+        let code = match logical_key {
+            Key::Named(NamedKey::Enter) => Some(key::ENTER),
+            Key::Named(NamedKey::ArrowLeft) => Some(key::LEFT),
+            Key::Named(NamedKey::ArrowRight) => Some(key::RIGHT),
+            Key::Named(NamedKey::ArrowUp) => Some(key::UP),
+            Key::Named(NamedKey::ArrowDown) => Some(key::DOWN),
+            Key::Named(NamedKey::Escape) => Some(key::ESCAPE),
+            Key::Character(ref ch) if ch.len()==1 && ch.is_ascii() => Some(ch.as_bytes()[0].to_ascii_lowercase() as u32),
+            _ => None,
+        };
+        if let Some(code)=code {
+            if state == ElementState::Pressed { self.input.keys.insert(code); }
+            else { self.input.keys.remove(&code); }
+        }
+    }
+
     fn replace(&mut self, revision: u64, bytes: Vec<u8>) {
         self.candidate = None;
         match crate::cartridge::Cartridge::open(bytes, wake) {
@@ -647,6 +671,8 @@ struct App {
     scroll_end: bool,
     /// The open harness seat; `None` shows the list.
     seat: Option<SeatView>,
+    #[cfg(target_os = "ios")]
+    inline: inline::Cartridges,
     /// The system keyboard's height in points, 0 when it is down.
     keyboard: f32,
     recording: bool,
@@ -783,10 +809,17 @@ impl App {
             self.recording = false;
         }
         self.notice = None;
-        match SeatView::open(pair, id, &std::env::temp_dir(), size, self.inbox.dark, wake) {
+        #[cfg(target_os = "ios")]
+        let swarm = self.inbox.seat(&id).map_or_else(String::new, |seat| seat.swarm.clone());
+        match SeatView::open(pair, id, &std::env::temp_dir(), size, self.inbox.dark, wake,
+            #[cfg(target_os = "ios")]
+            swarm,
+        ) {
             Ok(view) => {
                 #[cfg(target_os = "ios")]
                 self.clear_paste_focus();
+                #[cfg(target_os = "ios")]
+                { self.inline = inline::Cartridges::default(); }
                 self.seat = Some(view);
             }
             Err(error) => report(&format!("BBOXY_SEAT_ERROR {error}")),
@@ -802,6 +835,8 @@ impl App {
             shell::voice(false);
             self.recording = false;
         }
+        #[cfg(target_os = "ios")]
+        { self.inline = inline::Cartridges::default(); }
         self.seat = None;
         self.keyboard = 0.;
     }
@@ -975,6 +1010,12 @@ impl App {
                     self.gesture = None;
                     return;
                 }
+                #[cfg(target_os = "ios")]
+                if self.inline.tap(point) {
+                    self.gesture = None;
+                    self.pump();
+                    return;
+                }
                 let hit = layout.controls.iter().find(|(r, _)| {
                     point[0] >= r.x
                         && point[0] < r.right()
@@ -1006,7 +1047,7 @@ impl App {
 
     #[cfg(target_os = "ios")]
     fn draft_target(&self) -> Option<(bool, String)> {
-        if self.cartridge.is_some() {
+        if self.cartridge.is_some() || self.inline.focused() {
             return None;
         }
         if let Some(seat) = &self.seat {
@@ -1136,6 +1177,8 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "ios")]
+        let want_ime = want_ime && !self.inline.focused();
         if want_ime != self.ime {
             self.ime = want_ime;
             window.set_ime_allowed(want_ime);
@@ -1447,7 +1490,10 @@ impl ApplicationHandler for App {
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
         #[cfg(target_os = "ios")]
-        self.clear_paste_focus();
+        {
+            self.clear_paste_focus();
+            self.inline = inline::Cartridges::default();
+        }
         self.display = None;
         self.stop_scrolling();
         report("BBOXY_INBOX_SUSPENDED");
@@ -1466,22 +1512,17 @@ impl ApplicationHandler for App {
             WindowEvent::Touch(touch) if self.display.is_some() => self.touch(&window, touch),
             WindowEvent::KeyboardInput { event, .. } if self.cartridge.is_some() => {
                 let cart = self.cartridge.as_mut().unwrap();
-                use bboxy450_wasm::key;
-                let code = match event.logical_key {
-                    Key::Named(NamedKey::Enter) => Some(key::ENTER),
-                    Key::Named(NamedKey::ArrowLeft) => Some(key::LEFT),
-                    Key::Named(NamedKey::ArrowRight) => Some(key::RIGHT),
-                    Key::Named(NamedKey::ArrowUp) => Some(key::UP),
-                    Key::Named(NamedKey::ArrowDown) => Some(key::DOWN),
-                    Key::Named(NamedKey::Escape) => Some(key::ESCAPE),
-                    Key::Character(ref ch) if ch.len()==1 && ch.is_ascii() => Some(ch.as_bytes()[0].to_ascii_lowercase() as u32),
-                    _ => None,
-                };
-                if let Some(code)=code {
-                    if event.state == ElementState::Pressed { cart.input.keys.insert(code); }
-                    else { cart.input.keys.remove(&code); }
-                }
+                cart.key(event.logical_key, event.state);
             }
+            #[cfg(target_os = "ios")]
+            WindowEvent::KeyboardInput { event, .. } if self.inline.focused() => {
+                if let Some(cart) = self.inline.input() {
+                    cart.key(event.logical_key, event.state);
+                }
+                window.request_redraw();
+            }
+            #[cfg(target_os = "ios")]
+            WindowEvent::Ime(Ime::Commit(_)) if self.inline.focused() => {}
             WindowEvent::Ime(Ime::Commit(_)) if self.cartridge.is_some() => {}
             WindowEvent::Ime(Ime::Commit(text)) => {
                 match &self.seat {
@@ -1537,7 +1578,11 @@ impl ApplicationHandler for App {
                     bar_label(&mut bar,[safe.x+84.,safe.y+8.],label,15.,500,palette.accent);
                     self.display.as_mut().unwrap().draw(&window,&bar,None,&[],Some(cart.worker.as_ref().map_or(&[],|w| w.picture.as_slice())))
                 } else { match self.seat_screen(screen, safe) {
-                    Some(layout) => {
+                    Some(mut layout) => {
+                        #[cfg(target_os = "ios")]
+                        if let Some(pair) = &self.pair {
+                            self.inline.paint(pair, &mut layout.list, &mut layout.over, layout.view);
+                        }
                         let images = self.seat.as_ref().map_or(&[][..], |s| &s.shot.images[..]);
                         let Some(display) = &mut self.display else {
                             return;

@@ -88,6 +88,7 @@ impl SeatView {
         size: [f32; 2],
         dark: bool,
         wake: impl Fn() + Send + 'static,
+        #[cfg(target_os = "ios")] swarm: String,
     ) -> std::io::Result<Self> {
         let relay = Relay::start(pair.clone(), seat.clone(), dir)?;
         let (tx, rx) = channel();
@@ -95,7 +96,10 @@ impl SeatView {
         let (out, own) = (latest.clone(), tx.clone());
         std::thread::Builder::new()
             .name("bboxy-seat".into())
-            .spawn(move || run(relay, pair, rx, own, out, size, dark, wake))?;
+            .spawn(move || run(relay, pair, rx, own, out, size, dark, wake,
+                #[cfg(target_os = "ios")]
+                swarm,
+            ))?;
         Ok(Self {
             seat,
             tx,
@@ -142,6 +146,7 @@ fn run(
     mut size: [f32; 2],
     mut dark: bool,
     wake: impl Fn(),
+    #[cfg(target_os = "ios")] swarm: String,
 ) {
     // The bridge spawns its connection on the shared runtime.
     let _runtime = bbt_rt::handle().enter();
@@ -150,6 +155,8 @@ fn run(
     view.anim = Clock::live(false);
     // Catch-up: a reopened seat shows its last two pages of items, not the whole log.
     bboxy450_harness::gateway::unix::UnixClient::set_catch_up(CATCH_UP_ITEMS);
+    #[cfg(target_os = "ios")]
+    bridge.set_image_preparation(Some(crate::mobile::inline::preparation(swarm)));
     bridge.connect(relay.socket.clone(), None);
     view.invalidate();
     let started = Instant::now();

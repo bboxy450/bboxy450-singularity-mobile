@@ -96,7 +96,7 @@ fn reply_within(reader: &mut BufReader<TcpStream>, wait: Duration) -> Result<Val
 
 /// A link chooses an artifact on the currently paired Mac. Its authority comes
 /// from the saved pairing; links never select a host, token, path, or tool grant.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ArtifactLink {
     pub(crate) swarm: String,
     pub(crate) id: String,

@@ -260,6 +260,68 @@ macro_rules! draft_paste {
 draft_paste!(DraftPaste, false);
 draft_paste!(BrokenDraftPaste, true);
 
+// A frame from a scrolled-off or closed seat entry can finish after it is replaced.
+macro_rules! inline_frames {
+    ($name:ident, $accept_stale:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    visible: bool = false;
+                    pending: bool = false;
+                    current: bool = false;
+                    stale_painted: bool = false;
+                }
+                events { Appear; Leave; Start; Finish; }
+                on Appear {
+                    case show when !visible => {
+                        set visible = true;
+                        preserve pending, current, stale_painted;
+                    }
+                    case unchanged when visible => {
+                        preserve visible, pending, current, stale_painted;
+                        ignore AlreadyVisible;
+                    }
+                }
+                on Leave {
+                    case drop_entry when true => {
+                        set visible = false;
+                        set current = false;
+                        preserve pending, stale_painted;
+                    }
+                }
+                on Start {
+                    case submit when visible && !pending => {
+                        set pending = true;
+                        set current = true;
+                        preserve visible, stale_painted;
+                    }
+                    case skip when !visible || pending => {
+                        preserve visible, pending, current, stale_painted;
+                        ignore NoVisibleEntryOrBusy;
+                    }
+                }
+                on Finish {
+                    case publish when visible && pending && (current || $accept_stale) => {
+                        set stale_painted = stale_painted || !current;
+                        set pending = false;
+                        set current = false;
+                        preserve visible;
+                    }
+                    case discard when !(visible && pending && (current || $accept_stale)) => {
+                        set pending = false;
+                        set current = false;
+                        preserve visible, stale_painted;
+                    }
+                }
+                #[invariant(id = "INLINE-FRAME-OWNER")]
+                fn frame_stays_with_its_viewport_entry() { !stale_painted }
+            }
+        }
+    }
+}
+inline_frames!(InlineFrames, false);
+inline_frames!(BrokenInlineFrames, true);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -280,6 +342,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(BrokenDocumentFrames::model(), "safety", root, &mut manifest)?;
     export(DraftPaste::model(), "pass", root, &mut manifest)?;
     export(BrokenDraftPaste::model(), "safety", root, &mut manifest)?;
+    export(InlineFrames::model(), "pass", root, &mut manifest)?;
+    export(BrokenInlineFrames::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }

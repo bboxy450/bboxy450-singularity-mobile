@@ -14,6 +14,10 @@ phone watches and steers.
   revision named in the link. Touch the running artifact to interact. A
   hardware keyboard can send game keys after you tap it. Done returns to Tasks.
   The paired Mac must support the phone door’s `task_document` request.
+  The selected swarm also shows assigned tasks below their seats. Tap a row to
+  open the same document.
+- **WASM replies on iPhone.** A cartridge in an assistant reply runs in the
+  transcript. Tap its frame to give it keyboard focus.
 - **Other seats** get a message box; the text goes to the seat as your message.
 - **Paste on iPhone.** Tap a draft to focus it. Touch and hold the input, then tap
   **Paste**, or use **Command-V** on a hardware keyboard. Pasted text stays in the

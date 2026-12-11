@@ -11,7 +11,7 @@ use bbt_ui::{
     modules::{
         accordion::Accordion,
         composer,
-        seat_row::{SeatRow, named as name_node},
+        seat_row::{SeatRow, TaskRow, named as name_node},
         stream_dock::{Author, Entry, Message, StreamDock, WorkItem},
         swarm_card::SwarmCard,
     },
@@ -74,7 +74,7 @@ pub(crate) struct Seat {
     harness: String,
     /// The swarm's ID and, when it has one, its name.
     #[serde(default)]
-    swarm: String,
+    pub(crate) swarm: String,
     #[serde(default)]
     pub(crate) swarm_name: String,
     /// A bboxy harness seat: its output opens in the harness's own view.
@@ -1010,8 +1010,36 @@ impl Inbox {
                 .find(|name| !name.is_empty())
                 .unwrap_or("Swarm");
             let rows: Vec<SeatRow> = seats.iter().map(|seat| seat.row()).collect();
-            let mut extra: Vec<c::Element> =
-                rows.iter().map(|row| row.element_in_swarm(ctx)).collect();
+            let mut extra = Vec::new();
+            let board = self.board.as_ref().filter(|board| board.swarm == swarm);
+            for (seat, row) in seats.iter().zip(&rows) {
+                extra.push(name_node(format!("phone-seat/{}", seat.id), row.element_in_swarm(ctx)));
+                if cfg!(any(test, target_os = "ios")) && let Some(board) = board {
+                    for (index, task) in board.tasks.iter().enumerate() {
+                        let assigned = match task["assignee_id"].as_str() {
+                            Some(id) => id == seat.id,
+                            None => task["assignee"].as_str() == Some(seat.name.as_str())
+                                && seats.iter().filter(|other| other.name == seat.name).count() == 1,
+                        };
+                        let state = task["status"].as_str().unwrap_or("open");
+                        if !assigned || matches!(state, "done" | "closed" | "cancelled")
+                            || task["id"].as_str().is_none()
+                        {
+                            continue;
+                        }
+                        let task_row = TaskRow {
+                            title: task["title"].as_str().unwrap_or("Task").into(),
+                            state: state.into(),
+                            bug: false,
+                            violates: None,
+                            constrains: None,
+                            waits: None,
+                            may_accept: false,
+                        };
+                        extra.push(name_node(format!("phone-task/{index}"), task_row.element(ctx)));
+                    }
+                }
+            }
             if cwd.is_some() {
                 extra.push(ui::modules::swarm_card::workdir_row(swarm, cwd, false, ctx));
             }
@@ -1308,7 +1336,7 @@ impl Inbox {
         Some(seat.id.clone())
     }
 
-    fn seat(&self, id: &str) -> Option<&Seat> {
+    pub(crate) fn seat(&self, id: &str) -> Option<&Seat> {
         self.seats.iter().find(|s| s.id == id)
     }
 
@@ -2104,28 +2132,26 @@ impl Inbox {
                 let mut nodes = Vec::new();
                 named(layout, &mut nodes);
                 let placed = |r: Rect| Rect::new(x, top + r.y, width, r.h);
-                // Each seat row is everything named under its slot in the card body.
-                for (slot, seat) in seats.iter().enumerate() {
-                    let prefix = format!("body/extra{slot}/");
-                    let rows = nodes.iter().filter(|(key, _)| key.starts_with(&prefix));
-                    let Some((first, last)) =
-                        rows.fold(None, |span: Option<(f32, f32)>, (_, r)| {
-                            Some(span.map_or((r.y, r.bottom()), |(a, b)| {
-                                (a.min(r.y), b.max(r.bottom()))
-                            }))
-                        })
-                    else {
-                        continue;
-                    };
-                    let bounds = Rect::new(x, top + first, width, last - first);
-                    controls.push((bounds, Action::Seat(seat.id.clone())));
-                    if self.catalog.is_some() {
-                        holds.push((
-                            bounds,
-                            Action::Menu(Step::Seat {
-                                seat: seat.id.clone(),
-                            }),
-                        ));
+                for (key, bounds) in &nodes {
+                    if let Some((_, seat_id)) = key.rsplit_once("/phone-seat/")
+                        && let Some(seat) = seats.iter().find(|seat| seat.id == seat_id)
+                    {
+                        let bounds = placed(*bounds);
+                        controls.push((bounds, Action::Seat(seat.id.clone())));
+                        if self.catalog.is_some() {
+                            holds.push((bounds, Action::Menu(Step::Seat { seat: seat.id.clone() })));
+                        }
+                    }
+                    if let Some((_, index)) = key.rsplit_once("/phone-task/")
+                        && let Ok(index) = index.parse::<usize>()
+                        && let Some(board) = self.board.as_ref().filter(|board| board.swarm == *id)
+                        && let Some(task) = board.tasks.get(index)
+                        && let Some(task_id) = task["id"].as_str()
+                    {
+                        controls.push((placed(*bounds), Action::Task(
+                            (*id).to_owned(), task_id.to_owned(),
+                            task["title"].as_str().unwrap_or("Task").to_owned(),
+                        )));
                     }
                 }
                 // A tap on the name makes the swarm active; holding it opens its menu.
@@ -2972,6 +2998,27 @@ mod tests {
         assert!(!frame.draw.primitives.iter().any(
             |p| matches!(p, Prim::Text { text, .. } if text.contains("landed it"))
         ));
+    }
+
+    #[test]
+    fn assigned_task_row_opens_document_from_under_its_seat() {
+        let mut inbox = control_inbox();
+        inbox.receive(Incoming::Board(json!({
+            "swarm": "W1",
+            "tasks": [
+                {"id":"T1","title":"Task under Vesper","status":"claimed","assignee":"vesper"},
+                {"id":"T2","title":"Task under Corvin","status":"open","assignee_id":"A2"},
+                {"id":"T3","title":"Finished task","status":"done","assignee":"vesper"}
+            ]
+        })));
+        let frame = inbox.layout(SCREEN, Rect::new(0., 0., 390., 4000.));
+        let first = centre(&frame, |a| matches!(a, Action::Seat(id) if id == "A1"));
+        let task = centre(&frame, |a| matches!(a, Action::Task(_, id, _) if id == "T1"));
+        let second = centre(&frame, |a| matches!(a, Action::Seat(id) if id == "A2"));
+        let second_task = centre(&frame, |a| matches!(a, Action::Task(_, id, _) if id == "T2"));
+        assert!(first[1] < task[1] && task[1] < second[1] && second[1] < second_task[1]);
+        inbox.act(frame.hit(task).unwrap());
+        assert_eq!(inbox.open_task.take(), Some(("W1".into(), "T1".into(), "Task under Vesper".into())));
     }
 
     #[test]
