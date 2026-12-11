@@ -61,6 +61,8 @@ pub(crate) struct Shot {
     pub(crate) images: Vec<Arc<Image>>,
     /// The composer has focus: the system keyboard should be up.
     pub(crate) keyboard: bool,
+    #[cfg(target_os = "ios")]
+    pub(crate) draft: Option<Rect>,
     pub(crate) size: [f32; 2],
 }
 
@@ -118,7 +120,7 @@ impl SeatView {
     }
 }
 
-fn hit(r: Rect, at: [f32; 2]) -> bool {
+pub(crate) fn hit(r: Rect, at: [f32; 2]) -> bool {
     at[0] >= r.x && at[0] < r.right() && at[1] >= r.y && at[1] < r.bottom()
 }
 
@@ -296,6 +298,10 @@ fn run(
             over,
             images,
             keyboard,
+            #[cfg(target_os = "ios")]
+            draft: view.frame.layout.as_ref()
+                .and_then(|layout| composer::Regions::new(layout).ok())
+                .map(|regions| regions.body),
             size,
         });
         wake();

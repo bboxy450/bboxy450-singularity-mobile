@@ -25,7 +25,8 @@ extern void bboxy450_ios_voice_wav(const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_voice_ended(const char *error);
 extern void bboxy450_ios_keyboard(float height);
 extern void bboxy450_ios_changed(void);
-extern void bboxy450_ios_shell(bool (*is_dark)(void), void (*attach)(void), void (*voice)(bool));
+extern void bboxy450_ios_shell(bool (*is_dark)(void), void (*attach)(void), void (*voice)(bool), void (*paste_focus)(uint64_t),
+                                void (*paste_menu)(float, float));
 
 // A bboxy://pair?... link (the Mac's pairing QR code, read by the Camera) pairs the app.
 static void open_document(NSURL *url) {
@@ -75,6 +76,94 @@ static UIViewController *top_controller(void) {
 }
 
 #import "TaskDocument.h"
+
+// UIKit supplies clipboard access for the button the operator taps.
+extern void bboxy450_ios_paste(uint64_t focus, const uint8_t *bytes, size_t count);
+
+@interface BboxyPasteTarget : NSObject <UIPasteConfigurationSupporting>
+@property(nonatomic,copy) UIPasteConfiguration *pasteConfiguration;
+@property(nonatomic,weak) UIViewController *controller;
+@property(nonatomic,strong) UIPasteControl *control;
+@property(nonatomic,strong) UIKeyCommand *shortcut;
+@property(nonatomic) uint64_t focus;
+@end
+
+static BboxyPasteTarget *draftPaste;
+
+static void deliver_paste(BboxyPasteTarget *target, NSString *text) {
+    if (!target || target != draftPaste || target.controller.presentedViewController || !text.length) return;
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    bboxy450_ios_paste(target.focus, data.bytes, data.length);
+}
+
+@implementation BboxyPasteTarget
+- (BOOL)canPasteItemProviders:(NSArray<NSItemProvider *> *)providers {
+    for (NSItemProvider *provider in providers) {
+        if ([provider canLoadObjectOfClass:NSString.class]) return YES;
+    }
+    return NO;
+}
+
+- (void)pasteItemProviders:(NSArray<NSItemProvider *> *)providers {
+    [self.control removeFromSuperview];
+    for (NSItemProvider *provider in providers) {
+        if (![provider canLoadObjectOfClass:NSString.class]) continue;
+        [provider loadObjectOfClass:NSString.class completionHandler:^(id<NSItemProviderReading> value, NSError *error) {
+            if (![value isKindOfClass:NSString.class]) return;
+            dispatch_async(dispatch_get_main_queue(), ^{ deliver_paste(self, (NSString *)value); });
+        }];
+        break;
+    }
+}
+@end
+
+@interface UIViewController (BboxyDraftPaste)
+- (void)bboxyPasteDraft:(UIKeyCommand *)command;
+@end
+@implementation UIViewController (BboxyDraftPaste)
+- (void)bboxyPasteDraft:(UIKeyCommand *)command {
+    if (draftPaste.controller != self || self.presentedViewController) return;
+    [draftPaste.control removeFromSuperview];
+    deliver_paste(draftPaste, UIPasteboard.generalPasteboard.string);
+}
+@end
+
+static void shell_paste_focus(uint64_t focus) {
+    [draftPaste.controller removeKeyCommand:draftPaste.shortcut];
+    [draftPaste.control removeFromSuperview];
+    draftPaste = nil;
+    if (!focus) return;
+    UIWindow *window = connected.keyWindow ?: connected.windows.firstObject;
+    UIViewController *controller = window.rootViewController;
+    if (!controller) return;
+    draftPaste = [BboxyPasteTarget new];
+    draftPaste.focus = focus;
+    draftPaste.controller = controller;
+    draftPaste.pasteConfiguration = [[UIPasteConfiguration alloc] initWithAcceptableTypeIdentifiers:@[UTTypePlainText.identifier]];
+    draftPaste.shortcut = [UIKeyCommand keyCommandWithInput:@"v" modifierFlags:UIKeyModifierCommand action:@selector(bboxyPasteDraft:)];
+    draftPaste.shortcut.wantsPriorityOverSystemBehavior = YES;
+    [controller addKeyCommand:draftPaste.shortcut];
+}
+
+static void shell_paste_menu(float x, float y) {
+    UIViewController *controller = draftPaste.controller;
+    if (!controller || controller.presentedViewController) return;
+    if (!draftPaste.control) {
+        UIPasteControlConfiguration *config = [UIPasteControlConfiguration new];
+        config.displayMode = UIPasteControlDisplayModeIconAndLabel;
+        draftPaste.control = [[UIPasteControl alloc] initWithConfiguration:config];
+        draftPaste.control.target = draftPaste;
+        [draftPaste.control sizeToFit];
+    }
+    UIView *view = controller.view;
+    CGSize size = draftPaste.control.bounds.size;
+    size = CGSizeMake(MAX(96, size.width), MAX(44, size.height));
+    CGRect safe = UIEdgeInsetsInsetRect(view.bounds, view.safeAreaInsets);
+    draftPaste.control.frame = CGRectMake(
+        MAX(CGRectGetMinX(safe), MIN(x - size.width / 2, CGRectGetMaxX(safe) - size.width)),
+        MAX(CGRectGetMinY(safe), y - size.height - 8), size.width, size.height);
+    [view addSubview:draftPaste.control];
+}
 
 static bool shell_is_dark(void) {
     UITraitCollection *traits = connected != nil ? connected.traitCollection
@@ -277,7 +366,7 @@ static void shell_voice(bool start) {
 
 int main(void) {
     bboxy_doc_register((BboxyDocumentUI){bboxy_doc_open, bboxy_doc_sections, bboxy_doc_input, bboxy_doc_frame, bboxy_doc_error});
-    bboxy450_ios_shell(shell_is_dark, shell_attach, shell_voice);
+    bboxy450_ios_shell(shell_is_dark, shell_attach, shell_voice, shell_paste_focus, shell_paste_menu);
     bboxy450_ios_main();
     return 0;
 }

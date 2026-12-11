@@ -694,6 +694,8 @@ pub(crate) struct Frame {
     holds: Vec<(Rect, Action)>,
     /// Controls above the scrolling list: the message being written.
     bar: Vec<(Rect, Action)>,
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) draft: Option<Rect>,
 }
 
 impl Frame {
@@ -1686,7 +1688,7 @@ impl Inbox {
     }
 
     /// The draft being typed into: a message to a seat, or a question's answer.
-    fn draft_key(&self) -> Option<String> {
+    pub(crate) fn draft_key(&self) -> Option<String> {
         match &self.compose {
             Some(to) => Some(to.key()),
             None => self.focus.and_then(|index| self.key(index)),
@@ -1699,6 +1701,13 @@ impl Inbox {
         };
         let draft = self.drafts.entry(key).or_default();
         draft.extend(text.chars().filter(|ch| !ch.is_control()));
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn paste_text(&mut self, text: &str) {
+        if let Some(key) = self.draft_key() {
+            self.drafts.entry(key).or_default().push_str(text);
+        }
     }
 
     pub(crate) fn backspace(&mut self) {
@@ -1949,6 +1958,7 @@ impl Inbox {
         let mut controls = Vec::new();
         let mut holds = Vec::new();
         let mut above = Vec::new();
+        let mut draft = None;
         // The composer is outside the scrolling list and stays above the keyboard.
         match &self.compose {
             Some(to @ Compose::RenameSwarm(_)) => {
@@ -1961,6 +1971,7 @@ impl Inbox {
                     .get(&to.key())
                     .filter(|draft| !draft.is_empty())
                     .map_or("New swarm name", String::as_str);
+                draft = Some(input);
                 above.extend([(rename, Action::Send), (cancel, Action::CancelDraft)]);
                 for (bounds, title, fill) in [
                     (input, title, palette.focus),
@@ -2019,6 +2030,7 @@ impl Inbox {
                 }) && let Ok(regions) = composer::Regions::new(&layout)
                 {
                     paint_at(&layout, ui_ctx, [0., 0.], &mut draw);
+                    draft = Some(regions.body);
                     above.push((regions.send_rect(), Action::Send));
                     if let Some(cancel) = regions.cancel_rect() {
                         above.push((cancel, Action::CancelDraft));
@@ -2045,6 +2057,7 @@ impl Inbox {
                 controls,
                 holds,
                 bar: above,
+                draft,
             };
         }
         draw.clip(clip, [0.; 4]);
@@ -2285,6 +2298,11 @@ impl Inbox {
                     600,
                     accent,
                 );
+                if self.compose.is_none() && matches!(action, Action::Edit(i) if self.focus == Some(i)) {
+                    let top = bounds.y.max(clip.y);
+                    let bottom = bounds.bottom().min(clip.bottom());
+                    draft = Some(Rect::new(bounds.x, top, bounds.w, (bottom - top).max(0.)));
+                }
                 controls.push((bounds, action));
             }
         }
@@ -2296,6 +2314,7 @@ impl Inbox {
                 controls,
                 holds,
                 bar: above,
+                draft,
             };
         };
         // A sheet takes every tap: its rows, then anywhere else closes it.
@@ -2385,6 +2404,7 @@ impl Inbox {
             controls,
             holds,
             bar: above,
+            draft: None,
         }
     }
 
@@ -2872,6 +2892,20 @@ mod tests {
         assert_eq!(glance(&long).chars().count(), 281);
         assert!(glance(&long).ends_with('…'));
         assert_eq!(glance("  é  "), "é");
+    }
+
+    #[test]
+    fn pasted_text_stays_in_the_focused_draft_until_send() {
+        let mut inbox = control_inbox();
+        inbox.outbox.clear();
+        inbox.paste_text("no focus");
+        inbox.act(Action::Write("W1".into()));
+        inbox.type_text("before ");
+        let pasted = "café 🦊\nsecond\tline";
+        inbox.paste_text(pasted);
+        assert!(inbox.outbox.is_empty());
+        inbox.submit();
+        assert!(matches!(inbox.outbox.as_slice(), [Outgoing::Say { swarm, text }] if swarm == "W1" && text == &format!("before {pasted}")));
     }
 
     #[test]

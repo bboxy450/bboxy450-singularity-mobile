@@ -5,6 +5,7 @@
 # Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
 from itertools import groupby
+from contextlib import contextmanager, nullcontext
 import hashlib
 import socketserver
 import threading
@@ -298,8 +299,105 @@ def paired_artifact_smoke(udid, fixture):
             thread.join()
 
 
-def ios(wasm=False):
-    name = NAME + "-wasm" if wasm else NAME
+@contextmanager
+def paste_door(udid):
+    token = os.urandom(32).hex()
+    replies = []
+    question = {
+        "seat": "clipboard", "role": "Executor", "swarm": "Fixture", "node": "Mac",
+        "generation": 1, "item": "draft", "kind": "question", "asked_at": 1,
+        "message": "Clipboard smoke test", "schema": {"type": "string"},
+    }
+
+    class Door(socketserver.StreamRequestHandler):
+        def handle(self):
+            hello = json.loads(self.rfile.readline(65536))
+            if hello.get("hello", {}).get("token") != token:
+                return
+            self.wfile.write(b'{"hello":{}}\n')
+            for line in self.rfile:
+                message = json.loads(line)
+                if "questions" in message:
+                    self.wfile.write(json.dumps({"questions": [question]}).encode() + b"\n")
+                elif "answer" in message:
+                    replies.append(message["answer"]["reply"])
+                    self.wfile.write(b'{"done":{"item":"draft"}}\n')
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Door) as server:
+        server.daemon_threads = True
+        container = Path(output(*IOS, "get_app_container", udid, APP, "data").decode().strip())
+        docs = container / "Documents"
+        docs.mkdir(exist_ok=True)
+        (docs / "pairs.json").write_text(json.dumps([
+            {"host": f"127.0.0.1:{server.server_address[1]}", "token": token, "name": "Clipboard"}
+        ]))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield replies
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def ios_paste(udid, replies):
+    path = OUT / "ios-pasted.png"
+    ui = ("baguette",)
+    scale = ("--width", "10000", "--height", "10000")
+
+    def draft(color):
+        output(*IOS, "io", udid, "screenshot", path)
+        frame = Shot(path)
+        x = frame.width * 3 // 5
+        rows = [y for y in range(frame.height // 8, frame.height // 2)
+                if near(frame.pixel(x, y), color)]
+        if len(rows) < 24:
+            return None
+        middle = rows[len(rows) // 2]
+        # Compare the label's glyphs while leaving the caret and system UI out.
+        glyphs = [row[frame.width // 12 * frame.pixel_size : frame.width // 2 * frame.pixel_size]
+                  for row in frame.rows[middle - 25 : middle + 25]]
+        return str(middle * 10000 // frame.height), glyphs
+
+    def focused():
+        return draft((48, 72, 107))
+
+    def changed(previous):
+        current = focused()
+        return current if current and current[1] != previous else None
+
+    def tap(x, y):
+        run(*ui, "tap", "--udid", udid, "--x", x, "--y", y, *scale, stdout=subprocess.DEVNULL)
+
+    y, _ = until("answer field", lambda: draft(BUTTON), seconds=15)
+    tap("2600", y)
+    y, empty = until("focused answer", focused, seconds=15)
+
+    run(*IOS, "pbcopy", udid, input=b"Clipboard fox")
+    # A fresh simulator may show the system keyboard's QuickPath tour.
+    subprocess.run([*ui, "tap", "--udid", udid, "--label", "Continue"],
+                   check=False, timeout=30, stdout=subprocess.DEVNULL)
+    run(*ui, "tap", "--udid", udid, "--x", "2600", "--y", y, *scale,
+        "--duration", "0.8", stdout=subprocess.DEVNULL)
+    output(*IOS, "io", udid, "screenshot", OUT / "ios-paste-menu.png")
+    run(*ui, "tap", "--udid", udid, "--label", "Paste", "--touch")
+    y, first = until("touch paste changed the draft", lambda: changed(empty), seconds=15)
+    (OUT / "ios-touch-pasted.png").write_bytes(path.read_bytes())
+    assert not replies, "touch paste submitted the answer"
+
+    run(*IOS, "pbcopy", udid, input=b" jumps")
+    run(*ui, "key", "--udid", udid, "--code", "KeyV", "--modifiers", "command",
+        stdout=subprocess.DEVNULL)
+    y, _ = until("Command-V changed the draft", lambda: changed(first), seconds=15)
+    assert not replies, "keyboard paste submitted the answer"
+    tap("8200", y)
+    until("explicit Send reached the fixture", lambda: replies, seconds=10)
+    assert replies == ["Clipboard fox jumps"], replies
+    print(f"iOS touch Paste and Command-V inserted into the focused draft: {path}")
+
+
+def ios(wasm=False, paste=False):
+    name = NAME + "-wasm" if wasm else NAME + "-paste" if paste else NAME
     runtimes = json.loads(output(*IOS, "list", "-j", "runtimes"))["runtimes"]
     candidates = [
         r for r in runtimes
@@ -329,6 +427,8 @@ def ios(wasm=False):
         run(*IOS, "boot", udid)
     try:
         run(*IOS, "bootstatus", udid, timeout=240)
+        if paste:
+            run(*IOS, "ui", udid, "appearance", "dark")
         run(*IOS, "install", udid, ROOT / "apps/ios/bboxy450-singularity-mobile.app", timeout=150)
         env = os.environ.copy()
         if wasm:
@@ -337,8 +437,8 @@ def ios(wasm=False):
             document.parent.mkdir(exist_ok=True)
             document.write_bytes((ROOT / "crates/bboxy450-term-mobile/tests/sky.wasm").read_bytes())
             env["SIMCTL_CHILD_BBOXY_OPEN_WASM_FIXTURE"] = document.name
-        log = OUT / ("ios-wasm.log" if wasm else "ios.log")
-        with log.open("wb") as writer:
+        log = OUT / f"ios{name.removeprefix(NAME)}.log"
+        with (paste_door(udid) if paste else nullcontext()) as replies, log.open("wb") as writer:
             app = subprocess.Popen(
                 [*IOS, "launch", "--console", "--terminate-running-process", udid, APP],
                 stdout=writer, stderr=subprocess.STDOUT, env=env,
@@ -357,6 +457,8 @@ def ios(wasm=False):
                     until("WASM sky on the iOS Metal surface", rendered, seconds=90, process=app)
                     print(f"iOS WASM document rendered red at nine screen positions in {path}")
                     paired_artifact_smoke(udid, document)
+                elif paste:
+                    ios_paste(udid, replies)
                 else:
                     capture("ios", lambda path: output(*IOS, "io", udid, "screenshot", path))
             finally:
@@ -364,6 +466,8 @@ def ios(wasm=False):
     finally:
         if not already_booted:
             run(*IOS, "shutdown", udid)
+        if paste and not matches:
+            run(*IOS, "delete", udid)
 
 
 def emulator_port():
@@ -452,4 +556,5 @@ def android():
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda signum, _: sys.exit(128 + signum))
-    {"ios": ios, "ios-wasm": lambda: ios(wasm=True), "android": android}[sys.argv[1]]()
+    {"ios": ios, "ios-wasm": lambda: ios(wasm=True),
+     "ios-paste": lambda: ios(paste=True), "android": android}[sys.argv[1]]()

@@ -23,7 +23,8 @@ formal = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(formal)
 expected = {"InboxLifecycle": "pass", "BrokenSurfaceRetention": "safety",
             "ScrollLifecycle": "pass", "BrokenScrollTouchCancellation": "safety",
-            "DocumentFrames": "pass", "BrokenDocumentFrames": "safety"}
+            "DocumentFrames": "pass", "BrokenDocumentFrames": "safety",
+             "DraftPaste": "pass", "BrokenDraftPaste": "safety"}
 
 
 def run():

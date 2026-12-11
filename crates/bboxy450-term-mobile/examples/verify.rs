@@ -194,6 +194,72 @@ macro_rules! document_frames {
 document_frames!(DocumentFrames, false);
 document_frames!(BrokenDocumentFrames, open);
 
+// A single UIKit item-provider completion may cross any number of draft changes.
+macro_rules! draft_paste {
+    ($name:ident, $accept_stale:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    focused: bool = false;
+                    pending: bool = false;
+                    same_generation: bool = false;
+                    wrong_draft: bool = false;
+                }
+                events { Focus; Blur; Request; Complete; Cancel; }
+                on Focus {
+                    case change when true => {
+                        set focused = true;
+                        set same_generation = false;
+                        preserve pending, wrong_draft;
+                    }
+                }
+                on Blur {
+                    case leave when true => {
+                        set focused = false;
+                        set same_generation = false;
+                        preserve pending, wrong_draft;
+                    }
+                }
+                on Request {
+                    case start when focused && !pending => {
+                        set pending = true;
+                        set same_generation = true;
+                        preserve focused, wrong_draft;
+                    }
+                    case ignore_request when !focused || pending => {
+                        preserve focused, pending, same_generation, wrong_draft;
+                        ignore NoDraftOrPending;
+                    }
+                }
+                on Complete {
+                    case insert when pending && focused && (same_generation || $accept_stale) => {
+                        set wrong_draft = wrong_draft || !same_generation;
+                        set pending = false;
+                        set same_generation = false;
+                        preserve focused;
+                    }
+                    case discard when !(pending && focused && (same_generation || $accept_stale)) => {
+                        set pending = false;
+                        set same_generation = false;
+                        preserve focused, wrong_draft;
+                    }
+                }
+                on Cancel {
+                    case provider_failed when true => {
+                        set pending = false;
+                        set same_generation = false;
+                        preserve focused, wrong_draft;
+                    }
+                }
+                #[invariant(id = "PASTE-OWNER")]
+                fn completion_stays_with_originating_draft() { !wrong_draft }
+            }
+        }
+    }
+}
+draft_paste!(DraftPaste, false);
+draft_paste!(BrokenDraftPaste, true);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -212,6 +278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(BrokenScrollTouchCancellation::model(), "safety", root, &mut manifest)?;
     export(DocumentFrames::model(), "pass", root, &mut manifest)?;
     export(BrokenDocumentFrames::model(), "safety", root, &mut manifest)?;
+    export(DraftPaste::model(), "pass", root, &mut manifest)?;
+    export(BrokenDraftPaste::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }

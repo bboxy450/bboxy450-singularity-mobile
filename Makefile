@@ -25,6 +25,7 @@ help:
 	  'make ios-sim                   Build and install the Simulator app when a device is booted' \
 	  '  IOS_SIM_PROFILE=release IOS_SIM_DEVICE=<udid> builds for native profiling' \
 	  'make ios-smoke                 Boot, launch and capture the iOS Simulator' \
+	  'make ios-paste-smoke           Check touch and hardware-key paste on an iPhone simulator' \
 	  'make ios-archive [BUILD=n]     Build the device app into target/ios/*.xcarchive' \
 	  'make ios-ipa                   Sign the archive into an App Store IPA (no upload)' \
 	  'make testflight                Archive and upload once to TestFlight (docs/testflight.md)' \
@@ -64,10 +65,14 @@ ios-sim:
 	@if [ "$(IOS_SIM_INSTALL)" != 0 ] && { [ "$(IOS_SIM_DEVICE)" != booted ] || xcrun simctl list devices booted | grep -q Booted; }; then \
 	  xcrun simctl install "$(IOS_SIM_DEVICE)" "$(IOS_BUNDLE)" && echo "installed in the simulator"; fi
 
-.PHONY: ios-wasm-smoke
+.PHONY: ios-wasm-smoke ios-paste-smoke
 ios-wasm-smoke: IOS_SIM_INSTALL=0
 ios-wasm-smoke: ios-sim
 	python3 scripts/smoke.py ios-wasm
+
+ios-paste-smoke: IOS_SIM_INSTALL=0
+ios-paste-smoke: ios-sim
+	python3 scripts/smoke.py ios-paste
 
 ios-smoke: ios-sim
 	python3 scripts/smoke.py ios

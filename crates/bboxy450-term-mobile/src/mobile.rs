@@ -46,6 +46,8 @@ enum Native {
     /// Recording or transcription stopped; `Some` says why it could not run.
     VoiceEnded(Option<String>),
     Keyboard(f32),
+    #[cfg(target_os = "ios")]
+    Paste(u64, String),
 }
 static NATIVE: Mutex<Vec<Native>> = Mutex::new(Vec::new());
 
@@ -65,6 +67,8 @@ mod shell {
         is_dark: extern "C" fn() -> bool,
         attach: extern "C" fn(),
         voice: extern "C" fn(bool),
+        paste_focus: extern "C" fn(u64),
+        paste_menu: extern "C" fn(f32, f32),
     }
     static SHELL: std::sync::OnceLock<Shell> = std::sync::OnceLock::new();
 
@@ -73,11 +77,15 @@ mod shell {
         is_dark: extern "C" fn() -> bool,
         attach: extern "C" fn(),
         voice: extern "C" fn(bool),
+        paste_focus: extern "C" fn(u64),
+        paste_menu: extern "C" fn(f32, f32),
     ) {
         let _ = SHELL.set(Shell {
             is_dark,
             attach,
             voice,
+            paste_focus,
+            paste_menu,
         });
     }
     // Each runs UIKit work on the main thread, the thread winit runs this loop on.
@@ -113,6 +121,26 @@ mod shell {
         }
         // SAFETY: the caller's contract.
         unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+    }
+
+    pub(super) fn paste_focus(focus: u64) {
+        if let Some(shell) = SHELL.get() {
+            (shell.paste_focus)(focus);
+        }
+    }
+
+    pub(super) fn paste_menu([x, y]: [f32; 2]) {
+        if let Some(shell) = SHELL.get() {
+            (shell.paste_menu)(x, y);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_paste(focus: u64, data: *const u8, len: usize) {
+        // The shell holds the UTF-8 NSData for the duration of this call.
+        if let Ok(text) = String::from_utf8(unsafe { bytes(data, len) }) {
+            native(Native::Paste(focus, text));
+        }
     }
 
     /// Bytes delivered by Files when the operator opens a WASM document.
@@ -246,6 +274,10 @@ fn run(event_loop: EventLoop<()>) {
         recording: false,
         notice: None,
         ime: false,
+        #[cfg(target_os = "ios")]
+        paste_target: None,
+        #[cfg(target_os = "ios")]
+        paste_generation: 0,
         sent_size: [0.; 2],
     };
     event_loop.run_app(&mut app).expect("mobile event loop");
@@ -621,6 +653,10 @@ struct App {
     /// One line in the seat bar: why dictation or an upload did not happen.
     notice: Option<String>,
     ime: bool,
+    #[cfg(target_os = "ios")]
+    paste_target: Option<(bool, String)>,
+    #[cfg(target_os = "ios")]
+    paste_generation: u64,
     sent_size: [f32; 2],
 }
 
@@ -748,13 +784,19 @@ impl App {
         }
         self.notice = None;
         match SeatView::open(pair, id, &std::env::temp_dir(), size, self.inbox.dark, wake) {
-            Ok(view) => self.seat = Some(view),
+            Ok(view) => {
+                #[cfg(target_os = "ios")]
+                self.clear_paste_focus();
+                self.seat = Some(view);
+            }
             Err(error) => report(&format!("BBOXY_SEAT_ERROR {error}")),
         }
         window.request_redraw();
     }
 
     fn close_seat(&mut self) {
+        #[cfg(target_os = "ios")]
+        self.clear_paste_focus();
         self.stop_scrolling();
         if self.recording {
             shell::voice(false);
@@ -923,6 +965,16 @@ impl App {
                 return;
             }
             TouchPhase::Ended if !dragging => {
+                #[cfg(target_os = "ios")]
+                if gesture.started.elapsed() >= Duration::from_millis(450)
+                    && let Some(seat) = &self.seat
+                    && seat.shot.keyboard
+                    && seat.shot.draft.is_some_and(|r| seat::hit(r, local))
+                {
+                    shell::paste_menu(point);
+                    self.gesture = None;
+                    return;
+                }
                 let hit = layout.controls.iter().find(|(r, _)| {
                     point[0] >= r.x
                         && point[0] < r.right()
@@ -952,6 +1004,24 @@ impl App {
         window.request_redraw();
     }
 
+    #[cfg(target_os = "ios")]
+    fn draft_target(&self) -> Option<(bool, String)> {
+        if self.cartridge.is_some() {
+            return None;
+        }
+        if let Some(seat) = &self.seat {
+            return seat.shot.keyboard.then(|| (true, seat.seat.clone()));
+        }
+        self.inbox.draft_key().map(|draft| (false, draft))
+    }
+
+    #[cfg(target_os = "ios")]
+    fn clear_paste_focus(&mut self) {
+        if self.paste_target.take().is_some() {
+            shell::paste_focus(0);
+        }
+    }
+
     /// Platform events, the seat's frames and the keyboard it wants.
     fn pump_seat(&mut self) {
         let events: Vec<Native> = std::mem::take(&mut *NATIVE.lock().unwrap());
@@ -962,6 +1032,19 @@ impl App {
                     let mut cart=OpenCartridge::new(name);
                     cart.replace(1, bytes);
                     self.cartridge=Some(cart);
+                }
+                #[cfg(target_os = "ios")]
+                Native::Paste(generation, text) => {
+                    if generation == self.paste_generation
+                        && self.paste_target.is_some()
+                        && self.draft_target() == self.paste_target
+                    {
+                        if let Some(seat) = &self.seat {
+                            seat.send(seat::Input::Insert(text));
+                        } else {
+                            self.inbox.paste_text(&text);
+                        }
+                    }
                 }
                 Native::Keyboard(height) => self.keyboard = height,
                 Native::VoiceEnded(error) => {
@@ -1041,6 +1124,18 @@ impl App {
             }
             None => self.inbox.editing(),
         };
+        #[cfg(target_os = "ios")]
+        {
+            let target = self.draft_target();
+            if self.paste_target != target {
+                self.clear_paste_focus();
+                if target.is_some() {
+                    self.paste_generation += 1;
+                    shell::paste_focus(self.paste_generation);
+                    self.paste_target = target;
+                }
+            }
+        }
         if want_ime != self.ime {
             self.ime = want_ime;
             window.set_ime_allowed(want_ime);
@@ -1281,6 +1376,12 @@ impl App {
                 let (screen, safe, _) = viewport(window);
                 let frame = self.inbox.layout(screen, safe);
                 let held = gesture.started.elapsed() >= Duration::from_millis(450);
+                #[cfg(target_os = "ios")]
+                if held && frame.draft.is_some_and(|r| seat::hit(r, point)) {
+                    shell::paste_menu(point);
+                    self.gesture = None;
+                    return;
+                }
                 let action = if held {
                     frame.hold(point)
                 } else {
@@ -1345,6 +1446,8 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        self.clear_paste_focus();
         self.display = None;
         self.stop_scrolling();
         report("BBOXY_INBOX_SUSPENDED");
