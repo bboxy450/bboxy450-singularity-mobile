@@ -7,8 +7,79 @@
 // UIKit owns layout and input. The document worker owns each WASM runtime.
 extern void bboxy_doc_closed(uint64_t generation);
 
+// Adapted from Apple's tap-to-reveal player interaction. The game still receives
+// taps when the control is hidden. https://support.apple.com/guide/iphone/iphcc3587b5d/ios
+@interface BboxyPlayerButton : UIButton
+@property(nonatomic,strong) UIImageView *glyph;
+@property uint64_t player;
+@property CFTimeInterval lastGameTap;
+@property(nonatomic) BOOL expanded;
+- (void)reveal;
+- (void)gameTapped;
+@end
+
+@implementation BboxyPlayerButton
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.glyph = [[UIImageView alloc] initWithFrame:CGRectMake(7, 7, 30, 30)];
+        self.glyph.contentMode = UIViewContentModeCenter;
+        self.glyph.tintColor = UIColor.whiteColor;
+        self.glyph.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.76];
+        self.glyph.layer.cornerRadius = 15;
+        self.glyph.layer.borderWidth = 1 / UIScreen.mainScreen.scale;
+        self.glyph.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.38].CGColor;
+        [self addSubview:self.glyph];
+        self.expanded = NO;
+        for (NSString *name in @[UIAccessibilityVoiceOverStatusDidChangeNotification,
+                                 UIAccessibilitySwitchControlStatusDidChangeNotification]) {
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accessChanged:) name:name object:nil];
+        }
+    }
+    return self;
+}
+- (void)setExpanded:(BOOL)expanded {
+    _expanded = expanded;
+    self.accessibilityLabel = expanded ? @"Exit Fullscreen" : @"Fullscreen";
+    NSString *symbol = expanded ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right";
+    self.glyph.image = [UIImage systemImageNamed:symbol withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]];
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.glyph.transform = highlighted ? CGAffineTransformMakeScale(0.89, 0.89) : CGAffineTransformIdentity;
+}
+- (void)accessChanged:(NSNotification *)note { [self reveal]; }
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self reveal];
+    else [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fade) object:nil];
+}
+- (void)reveal {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fade) object:nil];
+    [self.layer removeAllAnimations];
+    self.alpha = 1;
+    self.userInteractionEnabled = YES;
+    if (self.window && !UIAccessibilityIsVoiceOverRunning() && !UIAccessibilityIsSwitchControlRunning())
+        [self performSelector:@selector(fade) withObject:nil afterDelay:2.8];
+}
+- (void)gameTapped {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!self.userInteractionEnabled && now - self.lastGameTap > 0.6) [self reveal];
+    self.lastGameTap = now;
+}
+- (void)fade {
+    if (self.isTracking || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) {
+        [self reveal];
+        return;
+    }
+    self.userInteractionEnabled = NO;
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.22 animations:^{ self.alpha = 0; }];
+}
+@end
+
 @interface BboxyArtifactView : UIImageView
 @property CGPoint pointer;
+@property(nonatomic,strong) BboxyPlayerButton *control;
 @property(nonatomic,strong) NSLayoutConstraint *aspect;
 @property(nonatomic,weak) UIStackView *inlineGroup;
 @property BOOL down;
@@ -28,6 +99,7 @@ extern void bboxy_doc_closed(uint64_t generation);
                                (point.y - (self.bounds.size.height - h) / 2) / h);
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self.control gameTapped];
     [self becomeFirstResponder]; [self point:touches.anyObject]; self.down = YES; self.tapped = YES;
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self point:touches.anyObject]; }
@@ -86,14 +158,6 @@ extern void bboxy_doc_closed(uint64_t generation);
     self.artifacts = [NSMutableDictionary dictionary];
     UILabel *loading = [UILabel new]; loading.text = @"Loading task…"; [self.stack addArrangedSubview:loading];
 }
-- (UIButton *)control:(NSString *)title action:(void (^)(void))action {
-    UIButtonConfiguration *config = [UIButtonConfiguration tintedButtonConfiguration];
-    config.title = title;
-    UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:
-        [UIAction actionWithHandler:^(__kindof UIAction *sender) { action(); }]];
-    [button.heightAnchor constraintEqualToConstant:44].active = YES;
-    return button;
-}
 - (void)restoreInline {
     BboxyArtifactView *view = self.expanded;
     if (!view) return;
@@ -103,6 +167,8 @@ extern void bboxy_doc_closed(uint64_t generation);
     [self.fullscreen removeFromSuperview];
     self.fullscreen = nil;
     self.expanded = nil;
+    view.control.expanded = NO;
+    [view.control reveal];
     [view becomeFirstResponder];
 }
 - (void)expand:(NSNumber *)slot {
@@ -115,23 +181,19 @@ extern void bboxy_doc_closed(uint64_t generation);
     overlay.backgroundColor = UIColor.blackColor;
     [parent addSubview:overlay];
     self.fullscreen = overlay;
-    __weak BboxyTaskDocument *document = self;
-    UIButton *exit = [self control:@"Exit Fullscreen" action:^{ [document restoreInline]; }];
-    exit.translatesAutoresizingMaskIntoConstraints = NO;
-    [overlay addSubview:exit];
     view.aspect.active = NO;
     [view removeFromSuperview];
     view.translatesAutoresizingMaskIntoConstraints = NO;
     [overlay addSubview:view];
     UILayoutGuide *safe = overlay.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [exit.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [exit.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
-        [view.topAnchor constraintEqualToAnchor:exit.bottomAnchor],
+        [view.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [view.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
         [view.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor]
     ]];
+    view.control.expanded = YES;
+    [view.control reveal];
     [view becomeFirstResponder];
 }
 - (void)display:(NSArray *)sections {
@@ -143,13 +205,23 @@ extern void bboxy_doc_closed(uint64_t generation);
         NSNumber *slot = section[@"artifact"];
         if (slot) {
             BboxyArtifactView *view = [BboxyArtifactView new];
-            view.userInteractionEnabled = YES; view.isAccessibilityElement = YES; view.accessibilityLabel = @"Interactive WASM artifact";
+            view.userInteractionEnabled = YES; view.isAccessibilityElement = NO;
             view.backgroundColor = UIColor.secondarySystemBackgroundColor;
             view.contentMode = UIViewContentModeScaleAspectFit;
             UIStackView *group = [UIStackView new];
             group.axis = UILayoutConstraintAxisVertical;
             __weak BboxyTaskDocument *document = self;
-            [group addArrangedSubview:[self control:@"Fullscreen" action:^{ [document expand:slot]; }]];
+            BboxyPlayerButton *button = [[BboxyPlayerButton alloc] initWithFrame:CGRectZero];
+            [button addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+                if (document.expanded) [document restoreInline]; else [document expand:slot];
+            }] forControlEvents:UIControlEventTouchUpInside];
+            view.control = button;
+            [view addSubview:button];
+            button.translatesAutoresizingMaskIntoConstraints = NO;
+            [NSLayoutConstraint activateConstraints:@[
+                [button.widthAnchor constraintEqualToConstant:44], [button.heightAnchor constraintEqualToConstant:44],
+                [button.topAnchor constraintEqualToAnchor:view.topAnchor], [button.trailingAnchor constraintEqualToAnchor:view.trailingAnchor]
+            ]];
             [group addArrangedSubview:view];
             view.inlineGroup = group;
             [self.stack addArrangedSubview:group];

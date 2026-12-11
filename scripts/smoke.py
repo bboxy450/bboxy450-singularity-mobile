@@ -174,6 +174,24 @@ def capture(platform, shot):
     return first_button
 
 
+def reveal_player(udid, path, label, point=None):
+    """Verify the idle hit target disappears, then reveal and tap its accessible button."""
+    time.sleep(3.3)
+    output(*IOS, "io", udid, "screenshot", path.with_stem(path.stem + "-idle"))
+    tree = output("baguette", "describe-ui", "--udid", udid).decode()
+    assert f'"{label}"' not in tree, f"{label} still visible after the fade"
+    if point is None:
+        frame = Shot(path)
+        rows = [y for y in range(0, frame.height, 8)
+                if near(frame.pixel(frame.width // 2, y), (255, 0, 0))]
+        assert rows, "missing game surface"
+        point = (5000, (rows[0] + rows[-1]) * 5000 // frame.height)
+    output("baguette", "tap", "--udid", udid, "--x", str(point[0]), "--y", str(point[1]),
+           "--width", "10000", "--height", "10000")
+    output(*IOS, "io", udid, "screenshot", path.with_stem(path.stem + "-controls"))
+    output("baguette", "tap", "--udid", udid, "--label", label)
+
+
 def paired_artifact_smoke(udid, fixture):
     swarm = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     artifact = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
@@ -291,7 +309,7 @@ def paired_artifact_smoke(udid, fixture):
                 return len(reds)*8 > shot.height//8 and len(reds)*8 < shot.height*2//3
             until("WASM rendered inside the task sheet",inline,seconds=40)
             assert subprocess.run([str(OUT/"locate-text"),str(path),"Document smoke"]).returncode == 0
-            output("baguette", "tap", "--udid", udid, "--label", "Fullscreen")
+            reveal_player(udid, path, "Fullscreen")
             expanded = OUT / "ios-task-fullscreen.png"
             def expanded_sky():
                 output(*IOS, "io", udid, "screenshot", expanded)
@@ -299,7 +317,7 @@ def paired_artifact_smoke(udid, fixture):
                 return all(near(shot.pixel(x, shot.height // 2), (255, 0, 0))
                            for x in (3, shot.width // 2, shot.width - 4))
             until("task game fills the width in fullscreen", expanded_sky, seconds=20)
-            output("baguette", "tap", "--udid", udid, "--label", "Exit Fullscreen")
+            reveal_player(udid, expanded, "Exit Fullscreen")
             until("running game returned inline", inline, seconds=20)
             output("baguette","tap","--udid",udid,"--label","Done")
             until("returned to task list",locate,seconds=12)

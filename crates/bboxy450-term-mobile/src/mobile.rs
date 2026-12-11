@@ -52,6 +52,8 @@ enum Native {
     Keyboard(f32),
     #[cfg(target_os = "ios")]
     Paste(u64, String),
+    #[cfg(target_os = "ios")]
+    Player(u64, bool),
 }
 static NATIVE: Mutex<Vec<Native>> = Mutex::new(Vec::new());
 
@@ -73,6 +75,7 @@ mod shell {
         voice: extern "C" fn(bool),
         paste_focus: extern "C" fn(u64),
         paste_menu: extern "C" fn(f32, f32),
+        players: extern "C" fn(*const super::inline::PlayerSite, usize, u64),
     }
     static SHELL: std::sync::OnceLock<Shell> = std::sync::OnceLock::new();
 
@@ -83,6 +86,7 @@ mod shell {
         voice: extern "C" fn(bool),
         paste_focus: extern "C" fn(u64),
         paste_menu: extern "C" fn(f32, f32),
+        players: extern "C" fn(*const super::inline::PlayerSite, usize, u64),
     ) {
         let _ = SHELL.set(Shell {
             is_dark,
@@ -90,7 +94,17 @@ mod shell {
             voice,
             paste_focus,
             paste_menu,
+            players,
         });
+    }
+    pub(super) fn players(sites: &[super::inline::PlayerSite], reveal: u64) {
+        if let Some(shell) = SHELL.get() {
+            (shell.players)(sites.as_ptr(), sites.len(), reveal);
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_toggle_player(player: u64, expanded: bool) {
+        native(Native::Player(player, expanded));
     }
     // Each runs UIKit work on the main thread, the thread winit runs this loop on.
     pub(super) fn is_dark() -> bool {
@@ -1087,6 +1101,8 @@ impl App {
                     self.cartridge=Some(cart);
                 }
                 #[cfg(target_os = "ios")]
+                Native::Player(player, expanded) => self.inline.toggle(player, expanded),
+                #[cfg(target_os = "ios")]
                 Native::Paste(generation, text) => {
                     if generation == self.paste_generation
                         && self.paste_target.is_some()
@@ -1581,6 +1597,8 @@ impl ApplicationHandler for App {
                 }
                 let (screen, safe, _) = viewport(&window);
                 let drawn = if let Some(cart) = self.cartridge.as_mut() {
+                    #[cfg(target_os = "ios")]
+                    shell::players(&[], 0);
                     cart.advance(screen);
                     let palette=Palette::of(self.inbox.dark);
                     let mut bar=DrawList::default();
@@ -1603,6 +1621,8 @@ impl ApplicationHandler for App {
                     }
                     None => {
                         let frame = self.inbox.layout(screen, safe);
+                        #[cfg(target_os = "ios")]
+                        shell::players(&[], 0);
                         let Some(display) = &mut self.display else {
                             return;
                         };

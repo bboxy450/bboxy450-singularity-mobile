@@ -25,8 +25,10 @@ extern void bboxy450_ios_voice_wav(const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_voice_ended(const char *error);
 extern void bboxy450_ios_keyboard(float height);
 extern void bboxy450_ios_changed(void);
+typedef struct { uint64_t player; float x, y; bool expanded; } BboxyPlayerSite;
+extern void bboxy450_ios_toggle_player(uint64_t player, bool expanded);
 extern void bboxy450_ios_shell(bool (*is_dark)(void), void (*attach)(void), void (*voice)(bool), void (*paste_focus)(uint64_t),
-                                void (*paste_menu)(float, float));
+                                void (*paste_menu)(float, float), void (*players)(const BboxyPlayerSite *, size_t, uint64_t));
 
 // A bboxy://pair?... link (the Mac's pairing QR code, read by the Camera) pairs the app.
 static void open_document(NSURL *url) {
@@ -76,6 +78,43 @@ static UIViewController *top_controller(void) {
 }
 
 #import "TaskDocument.h"
+
+// winit supplies visible player bounds in window points. UIKit owns the buttons,
+// their accessibility, and the fade even when a cartridge is waiting for a frame.
+static void shell_players(const BboxyPlayerSite *sites, size_t count, uint64_t reveal) {
+    static NSMutableArray<BboxyPlayerButton *> *buttons;
+    if (!buttons && count) buttons = [NSMutableArray array];
+    UIWindow *window = connected.keyWindow ?: connected.windows.firstObject;
+    UIView *host = window.rootViewController.view;
+    for (NSUInteger i = 0; i < count; i++) {
+        BboxyPlayerButton *button;
+        if (i < buttons.count) button = buttons[i];
+        else {
+            button = [[BboxyPlayerButton alloc] initWithFrame:CGRectZero];
+            [button addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+                BboxyPlayerButton *sender = action.sender;
+                bboxy450_ios_toggle_player(sender.player, sender.expanded);
+            }] forControlEvents:UIControlEventTouchUpInside];
+            [buttons addObject:button];
+        }
+        const BboxyPlayerSite site = sites[i];
+        BOOL changed = button.player != site.player || button.expanded != site.expanded;
+        if (changed) {
+            button.player = site.player;
+            button.expanded = site.expanded;
+        }
+        if (button.superview != host && host) [host addSubview:button];
+        CGRect frame = [host convertRect:CGRectMake(site.x, site.y, 44, 44) fromView:window];
+        if (site.expanded) frame.origin.y = MAX(frame.origin.y, host.safeAreaInsets.top);
+        if (!CGRectEqualToRect(frame, button.frame)) button.frame = frame;
+        if (changed) [button reveal];
+        else if (reveal == site.player) [button gameTapped];
+    }
+    while (buttons.count > count) {
+        [buttons.lastObject removeFromSuperview];
+        [buttons removeLastObject];
+    }
+}
 
 // UIKit supplies clipboard access for the button the operator taps.
 extern void bboxy450_ios_paste(uint64_t focus, const uint8_t *bytes, size_t count);
@@ -366,7 +405,7 @@ static void shell_voice(bool start) {
 
 int main(void) {
     bboxy_doc_register((BboxyDocumentUI){bboxy_doc_open, bboxy_doc_sections, bboxy_doc_input, bboxy_doc_frame, bboxy_doc_error});
-    bboxy450_ios_shell(shell_is_dark, shell_attach, shell_voice, shell_paste_focus, shell_paste_menu);
+    bboxy450_ios_shell(shell_is_dark, shell_attach, shell_voice, shell_paste_focus, shell_paste_menu, shell_players);
     bboxy450_ios_main();
     return 0;
 }

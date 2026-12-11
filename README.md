@@ -18,7 +18,9 @@ phone watches and steers.
   open the same document.
 - **WASM replies on iPhone.** A cartridge in an assistant reply runs in the
   transcript. Tap its frame to give it keyboard focus. In a reply or task
-  document, tap **Fullscreen** on the game. **Exit Fullscreen** returns to the
+  document, tap the corner arrows to enter or leave fullscreen. The arrows fade
+  after a moment. Tap the game to reveal them. VoiceOver and Switch Control keep
+  the button visible. Leaving fullscreen returns to the
   same spot with the game still running.
 - **Other seats** get a message box; the text goes to the seat as your message.
 - **Paste on iPhone.** Tap a draft to focus it. Touch and hold the input, then tap

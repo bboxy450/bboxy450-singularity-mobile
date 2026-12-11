@@ -399,6 +399,58 @@ macro_rules! fullscreen_player {
 fullscreen_player!(FullscreenPlayer, false);
 fullscreen_player!(BrokenFullscreenPlayer, true);
 
+// UIKit serializes taps, accessibility changes and the hide deadline.
+macro_rules! player_controls {
+    ($name:ident, $stale_hit:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    visible: bool = true;
+                    assistive: bool = false;
+                    swallowed: bool = false;
+                }
+                events { Timeout; TouchGame; RapidTap; EnableAssistive; DisableAssistive; }
+                on Timeout {
+                    case idle when true => {
+                        set visible = assistive;
+                        preserve assistive, swallowed;
+                    }
+                }
+                on TouchGame {
+                    case reveal when true => {
+                        set swallowed = swallowed || (!visible && $stale_hit);
+                        set visible = true;
+                        preserve assistive;
+                    }
+                }
+                on RapidTap {
+                    case play when true => {
+                        set swallowed = swallowed || (!visible && $stale_hit);
+                        preserve visible, assistive;
+                    }
+                }
+                on EnableAssistive {
+                    case enable when true => {
+                        set assistive = true;
+                        set visible = true;
+                        preserve swallowed;
+                    }
+                }
+                on DisableAssistive {
+                    case disable when true => {
+                        set assistive = false;
+                        preserve visible, swallowed;
+                    }
+                }
+                #[invariant(id = "PLAYER-CONTROLS")]
+                fn hidden_control_releases_input() { !swallowed && (!assistive || visible) }
+            }
+        }
+    }
+}
+player_controls!(PlayerControls, false);
+player_controls!(BrokenPlayerControls, true);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -425,6 +477,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(BrokenRecentChat::model(), "safety", root, &mut manifest)?;
     export(FullscreenPlayer::model(), "pass", root, &mut manifest)?;
     export(BrokenFullscreenPlayer::model(), "safety", root, &mut manifest)?;
+    export(PlayerControls::model(), "pass", root, &mut manifest)?;
+    export(BrokenPlayerControls::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }

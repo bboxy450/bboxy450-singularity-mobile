@@ -22,7 +22,10 @@ use bbt_ui_model::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub(super) const SIZE: [f32; 2] = [960., 600.];
@@ -101,16 +104,26 @@ pub(super) struct Cartridges {
     visible: Vec<Site>,
     expanded: Option<ArtifactLink>,
     focus: Option<ArtifactLink>,
+    controls: Vec<PlayerSite>,
+    reveal: u64,
 }
 #[derive(Clone)]
 struct Site {
     link: ArtifactLink,
     picture: Rect,
     visible: Rect,
-    button: Rect,
+}
+
+#[repr(C)]
+pub(super) struct PlayerSite {
+    player: u64,
+    x: f32,
+    y: f32,
+    expanded: bool,
 }
 
 struct Entry {
+    player: u64,
     cart: OpenCartridge,
     texture: Arc<Mutex<Option<Texture>>>,
 }
@@ -151,13 +164,6 @@ impl Cartridges {
     }
 
     pub(super) fn tap(&mut self, at: [f32; 2]) -> bool {
-        if let Some(site) = self.visible.iter().rev().find(|site| hit(site.button, at)) {
-            let link = site.link.clone();
-            self.expanded = self.expanded.is_none().then(|| link.clone());
-            self.focus = Some(link);
-            self.visible.clear();
-            return true;
-        }
         let site = self
             .visible
             .iter()
@@ -165,7 +171,12 @@ impl Cartridges {
             .find(|site| hit(site.visible, at))
             .cloned();
         let Some(site) = site else {
-            if self.expanded() {
+            if let Some(entry) = self
+                .expanded
+                .as_ref()
+                .and_then(|link| self.entries.get(link))
+            {
+                self.reveal = entry.player;
                 return true;
             }
             if let Some(cart) = self.input() {
@@ -180,15 +191,30 @@ impl Cartridges {
             cart.input.keys.clear();
         }
         self.focus = Some(site.link.clone());
-        let cart = &mut self
-            .entries
-            .get_mut(&site.link)
-            .expect("visible cartridge")
-            .cart;
+        let entry = self.entries.get_mut(&site.link).expect("visible cartridge");
+        self.reveal = entry.player;
+        let cart = &mut entry.cart;
         cart.input.x = (at[0] - site.picture.x) * SIZE[0] / site.picture.w;
         cart.input.y = (at[1] - site.picture.y) * SIZE[1] / site.picture.h;
         cart.input.tap = true;
         true
+    }
+
+    pub(super) fn toggle(&mut self, player: u64, was_expanded: bool) {
+        if self.expanded() != was_expanded {
+            return;
+        }
+        let Some(site) = self
+            .visible
+            .iter()
+            .find(|site| self.entries[&site.link].player == player)
+        else {
+            return;
+        };
+        let link = site.link.clone();
+        self.expanded = (!was_expanded).then(|| link.clone());
+        self.focus = Some(link);
+        self.visible.clear();
     }
 
     pub(super) fn paint(
@@ -201,22 +227,18 @@ impl Cartridges {
         safe: Rect,
     ) {
         self.visible.clear();
+        self.controls.clear();
+        let reveal = std::mem::take(&mut self.reveal);
         if let Some(link) = self.expanded.as_ref()
             && let Some(entry) = self.entries.get_mut(link)
         {
             list.primitives.clear();
             over.primitives.clear();
             list.rect(screen, 0., Color::hex("#0b0b10"));
-            let bar = Rect::new(safe.x, safe.y, safe.w, 44.);
-            let height = (safe.h - bar.h).max(1.);
+            let height = safe.h.max(1.);
             let scale = (safe.w / SIZE[0]).min(height / SIZE[1]);
             let (w, h) = (SIZE[0] * scale, SIZE[1] * scale);
-            let picture = Rect::new(
-                safe.x + (safe.w - w) / 2.,
-                bar.bottom() + (height - h) / 2.,
-                w,
-                h,
-            );
+            let picture = Rect::new(safe.x + (safe.w - w) / 2., safe.y + (height - h) / 2., w, h);
             entry.cart.advance(Rect::new(0., 0., SIZE[0], SIZE[1]));
             if let Some(image) = entry.picture() {
                 list.push(Prim::Image {
@@ -238,12 +260,17 @@ impl Cartridges {
                     Color::hex("#a9bad5"),
                 );
             }
-            let button = fullscreen_button(over, bar, true);
+            self.controls.push(PlayerSite {
+                player: entry.player,
+                x: safe.right() - 44.,
+                y: safe.y,
+                expanded: true,
+            });
+            super::shell::players(&self.controls, reveal);
             self.visible.push(Site {
                 link: link.clone(),
                 picture,
                 visible: picture,
-                button,
             });
             return;
         }
@@ -269,7 +296,9 @@ impl Cartridges {
                         Ok(watch) => cart.watch = Some(watch),
                         Err(error) => cart.message = Some(error.to_string()),
                     }
+                    static NEXT_PLAYER: AtomicU64 = AtomicU64::new(1);
                     Entry {
+                        player: NEXT_PLAYER.fetch_add(1, Ordering::Relaxed),
                         cart,
                         texture: Arc::default(),
                     }
@@ -296,16 +325,23 @@ impl Cartridges {
                     );
                     placeholders.unclip();
                 }
-                let button = fullscreen_button(&mut placeholders, visible, false);
+                if visible.w >= 44. && visible.h >= 44. {
+                    self.controls.push(PlayerSite {
+                        player: entry.player,
+                        x: visible.right() - 44.,
+                        y: visible.y,
+                        expanded: false,
+                    });
+                }
                 self.visible.push(Site {
                     link,
                     picture: rect,
                     visible,
-                    button,
                 });
             });
             list.primitives.extend(placeholders.primitives);
         }
+        super::shell::players(&self.controls, reveal);
         self.entries.retain(|link, _| painted.contains(link));
         if self
             .focus
@@ -317,30 +353,10 @@ impl Cartridges {
     }
 }
 
-fn fullscreen_button(list: &mut DrawList, visible: Rect, expanded: bool) -> Rect {
-    let width = visible.w.min(if expanded { 138. } else { 102. });
-    let button = Rect::new(
-        visible.right() - width,
-        visible.y,
-        width,
-        visible.h.min(44.),
-    );
-    list.clip(button, [0.; 4]);
-    list.rect(button, 5., Color::hex("#262932"));
-    bar_label(
-        list,
-        [button.x + 12., button.y + 12.],
-        if expanded {
-            "Exit Fullscreen"
-        } else {
-            "Fullscreen"
-        },
-        14.,
-        600,
-        Color::hex("#f2f3f6"),
-    );
-    list.unclip();
-    button
+impl Drop for Cartridges {
+    fn drop(&mut self) {
+        super::shell::players(&[], 0);
+    }
 }
 
 fn intersection(a: Rect, b: Rect) -> Rect {
