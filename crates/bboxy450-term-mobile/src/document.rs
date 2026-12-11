@@ -141,7 +141,7 @@ mod ios {
     fn run(ui: &DocumentUI, g: u64, pair: Pair, links: Vec<ArtifactLink>) {
         let mut renderer = None;
         // Only visible surfaces retain a live VM. Failed loads display their error once.
-        let mut carts: Vec<Option<Cart>> = links.iter().map(|_| None).collect();
+        let mut carts: Vec<Option<(Cart, u32, u32)>> = links.iter().map(|_| None).collect();
         let mut failed = vec![false; links.len()];
         let start = Instant::now();
         while current(g) {
@@ -187,19 +187,32 @@ mod ios {
                         let mut cart = Cart::new(&bytes, &[], Limits::display_worker())
                             .map_err(|e| e.to_string())?;
                         cart.init().map_err(|e| e.to_string())?;
-                        carts[slot] = Some(cart);
+                        let meta = bboxy450_wasm::meta(&bytes);
+                        let size = meta
+                            .w
+                            .zip(meta.h)
+                            .filter(|(w, h)| {
+                                (1.0..=4096.0).contains(w) && (1.0..=4096.0).contains(h)
+                            })
+                            .map_or((WIDTH, HEIGHT), |(w, h)| (w as u32, h as u32));
+                        carts[slot] = Some((cart, size.0, size.1));
                     }
                     let gpu = match &mut renderer {
                         Some(gpu) => gpu,
                         None => renderer.insert(Renderer::headless()?),
                     };
-                    let frame = carts[slot]
-                        .as_mut()
-                        .unwrap()
-                        .frame(1. / 12., &input)
-                        .map_err(|e| e.to_string())?;
-                    let rgba = gpu.snapshot(WIDTH, HEIGHT, frame, 1.)?;
-                    unsafe { (ui.frame)(g, slot, rgba.as_ptr(), WIDTH, HEIGHT) };
+                    let (cart, w, h) = carts[slot].as_mut().unwrap();
+                    input.w = *w as f32;
+                    input.h = *h as f32;
+                    input.x *= input.w;
+                    input.y *= input.h;
+                    // Keep the game's coordinates while bounding Metal readback on the phone.
+                    let scale = (768. / input.w.max(input.h)).min(1.);
+                    let width = (input.w * scale).round().max(1.) as u32;
+                    let height = (input.h * scale).round().max(1.) as u32;
+                    let frame = cart.frame(1. / 12., &input).map_err(|e| e.to_string())?;
+                    let rgba = gpu.snapshot(width, height, frame, scale)?;
+                    unsafe { (ui.frame)(g, slot, rgba.as_ptr(), width, height) };
                     Ok(())
                 })();
                 if let Err(error) = result {

@@ -9,6 +9,7 @@ extern void bboxy_doc_closed(uint64_t generation);
 
 @interface BboxyArtifactView : UIImageView
 @property CGPoint pointer;
+@property(nonatomic,strong) NSLayoutConstraint *aspect;
 @property BOOL down;
 @property BOOL tapped;
 @property uint32_t key;
@@ -87,7 +88,8 @@ extern void bboxy_doc_closed(uint64_t generation);
             view.userInteractionEnabled = YES; view.isAccessibilityElement = YES; view.accessibilityLabel = @"Interactive WASM artifact";
             view.backgroundColor = UIColor.secondarySystemBackgroundColor;
             [self.stack addArrangedSubview:view];
-            [view.heightAnchor constraintEqualToAnchor:view.widthAnchor multiplier:240./384.].active = YES;
+            view.aspect = [view.heightAnchor constraintEqualToAnchor:view.widthAnchor multiplier:240./384.];
+            view.aspect.active = YES;
             self.artifacts[slot] = view;
         } else {
             UILabel *label = [UILabel new]; label.numberOfLines = 0; label.adjustsFontForContentSizeCategory = YES;
@@ -124,7 +126,7 @@ bool bboxy_doc_input(uint64_t g, size_t slot, float *x, float *y, bool *down, bo
         if (doc.generation != g || !view.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
         visible = CGRectIntersectsRect([view convertRect:view.bounds toView:doc.scroll],doc.scroll.bounds);
         if (!visible) return;
-        *x = view.pointer.x * 384.; *y = view.pointer.y * 240.; *down = view.down;
+        *x = view.pointer.x; *y = view.pointer.y; *down = view.down;
         *tap = view.tapped; view.tapped = NO; *key = view.key; view.key = 0;
     });
     return visible;
@@ -137,7 +139,15 @@ void bboxy_doc_frame(uint64_t g, size_t slot, const uint8_t *rgba, uint32_t w, u
         CGImageRef image = CGImageCreate(w,h,8,32,w*4,space,kCGImageAlphaLast|kCGBitmapByteOrder32Big,provider,NULL,false,kCGRenderingIntentDefault);
         if (image) {
             dispatch_sync(dispatch_get_main_queue(), ^{
-                if (visibleDocument.generation == g) visibleDocument.artifacts[@(slot)].image = [UIImage imageWithCGImage:image];
+                BboxyArtifactView *view = visibleDocument.artifacts[@(slot)];
+                if (visibleDocument.generation != g || !view) return;
+                CGFloat ratio = (CGFloat)h / w;
+                if (fabs(view.aspect.multiplier - ratio) > 0.0001) {
+                    view.aspect.active = NO;
+                    view.aspect = [view.heightAnchor constraintEqualToAnchor:view.widthAnchor multiplier:ratio];
+                    view.aspect.active = YES;
+                }
+                view.image = [UIImage imageWithCGImage:image];
             });
             CGImageRelease(image);
         }
