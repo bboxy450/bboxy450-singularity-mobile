@@ -293,6 +293,7 @@ name = "bboxy450-term-mobile"
 version = "0.1.0"
 dependencies = [
  "android_logger",
+ "bboxy450-doc",
  "bboxy450-harness",
  "bboxy450-render",
  "bboxy450-rt",
@@ -336,8 +337,7 @@ dependencies = [
 
 [[package]]
 name = "bboxy450-wasm"
-version = "0.1.0"
-source = "git+https://github.com/bboxy450/bboxy450-wasm.git?rev=fd7fb7363d10679b4c117aa8b02497c49f321a6f#fd7fb7363d10679b4c117aa8b02497c49f321a6f"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "pollster",

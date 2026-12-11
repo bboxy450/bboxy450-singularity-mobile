@@ -18,8 +18,9 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
 sha2 = "0.10"
-bboxy450-wasm = { git = "https://github.com/bboxy450/bboxy450-wasm.git", rev = "fd7fb7363d10679b4c117aa8b02497c49f321a6f", features = ["render"] }
+bboxy450-wasm = { path = "../../vendor/bboxy450-term/crates/bboxy450-wasm", features = ["render"] }
 bbt-ui-model.workspace = true
+bboxy450-doc = { path = "../../vendor/bboxy450-term/crates/bbt-doc" }
 bbt-ui.workspace = true
 bbt-render.workspace = true
 serde = { version = "1", features = ["derive"] }

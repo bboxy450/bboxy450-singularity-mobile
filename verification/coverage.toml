@@ -6,9 +6,10 @@
 
 [[crate]]
 name = "bboxy450-term-mobile"
-models = ["InboxLifecycle", "BrokenSurfaceRetention", "ScrollLifecycle", "BrokenScrollTouchCancellation"]
-source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs", "crates/bboxy450-term-mobile/src/link.rs", "crates/bboxy450-term-mobile/src/relay.rs", "crates/bboxy450-term-mobile/src/seat.rs", "crates/bboxy450-term-mobile/src/scroll.rs"]
+models = ["InboxLifecycle", "BrokenSurfaceRetention", "ScrollLifecycle", "BrokenScrollTouchCancellation", "DocumentFrames", "BrokenDocumentFrames"]
+source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs", "crates/bboxy450-term-mobile/src/link.rs", "crates/bboxy450-term-mobile/src/relay.rs", "crates/bboxy450-term-mobile/src/seat.rs", "crates/bboxy450-term-mobile/src/scroll.rs", "crates/bboxy450-term-mobile/src/document.rs", "apps/ios/TaskDocument.h"]
 implementation_only = [
+  "DocumentFrames abstracts unique document generations by whether the reply names the current sheet. UIKit main-queue delivery, Markdown, Metal pixels, touch and dismissal are exercised by the iOS task-document smoke.",
   "UI kit layout and GPU output, actual platform lifecycle callbacks, touch coordinate conversion and IME",
   "ScrollLifecycle abstracts velocity and the finite decay as one fairly scheduled settle event. The Inbox event loop and seat worker each serialize their own input and ticks. The model checks contact, navigation and foreground cancellation. Actual frame deadlines, velocity, and hitting the viewport or transcript bounds are implementation checks.",
   "JSON Schema interpretation and answer value parsing",

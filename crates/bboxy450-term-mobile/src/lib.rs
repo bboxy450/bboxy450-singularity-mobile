@@ -6,6 +6,8 @@
 
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
 mod cartridge;
+#[cfg(any(target_os = "ios", test))]
+mod document;
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
 mod inbox;
 #[cfg(any(test, target_os = "ios", target_os = "android"))]

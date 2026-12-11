@@ -28,7 +28,7 @@ impl Cartridge {
         std::thread::Builder::new()
             .name("artifact-frame".into())
             .spawn(move || {
-                let mut cart = match Cart::new(&bytes, &[], Limits::default()).and_then(|mut cart| {
+                let mut cart = match Cart::new(&bytes, &[], Limits::display_worker()).and_then(|mut cart| {
                     cart.init()?;
                     Ok(cart)
                 }) {

@@ -9,6 +9,11 @@ phone watches and steers.
   status, approvals and composer, drawn by bboxy450-harness's own view (the code the
   Mac pane runs), over a pipe to the seat's socket. Swipe left or right to step
   between harness seats.
+- **Task documents on iPhone.** Tap a row under Tasks to read its Markdown.
+  WASM links and embeds draw inside the document, using the paired Mac and the
+  revision named in the link. Touch the running artifact to interact. A
+  hardware keyboard can send game keys after you tap it. Done returns to Tasks.
+  The paired Mac must support the phone door’s `task_document` request.
 - **Other seats** get a message box; the text goes to the seat as your message.
 - **Voice.** `Mic` dictates into the draft, recognised on the phone when it can be.
 - **Attachments.** `+` adds photos and screenshots (sent as images) and files (put on

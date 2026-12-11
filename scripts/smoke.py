@@ -185,6 +185,9 @@ def paired_artifact_smoke(udid, fixture):
     builds = [red, green]
     current = 1
     observed = set()
+    task_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX"
+    task_title = "Lantern demo"
+    document_read = threading.Event()
 
     class Door(socketserver.StreamRequestHandler):
         def handle(self):
@@ -198,6 +201,17 @@ def paired_artifact_smoke(udid, fixture):
                 send({"hello": {"host": "WASM smoke"}})
                 while line := self.rfile.readline(65536):
                     msg = json.loads(line)
+                    if "seats" in msg:
+                        send({"seats":[{"id":artifact,"generation":1,"name":"Demo","role":"solo","harness":"bboxy450-harness","swarm":swarm,"swarm_name":"Fixture","activity":{"kind":"idle"}}]})
+                        continue
+                    if "board" in msg:
+                        send({"board":{"swarm":swarm,"tasks":[{"id":task_id,"title":task_title,"status":"open"}],"messages":[]}})
+                        continue
+                    if "task_document" in msg:
+                        assert msg["task_document"] == {"swarm":swarm,"id":task_id}
+                        document_read.set()
+                        send({"task_document":{"swarm":swarm,"id":task_id,"body":f"# Document smoke\n\n[Play sky](artifact:{artifact}:1)","truncated":False}})
+                        return
                     if "artifact" not in msg:
                         send({"error": "fixture serves artifacts"})
                         continue
@@ -256,6 +270,29 @@ def paired_artifact_smoke(udid, fixture):
             open_link(url + "/1", "exact revision 1 requested", lambda: (1, 1) in observed)
             sky("pinned-one",(255,0,0))
             print("iOS paired artifact followed revision 2 and opened pinned revision 1")
+            # Return to Tasks and tap the actual label on the GPU-drawn board.
+            # The fixture simulator has a 390 x 844 point viewport (scaled by baguette).
+            output("baguette","tap","--udid",udid,"--x","32","--y","78","--width","390","--height","844")
+            row_png = OUT / "ios-task-list.png"
+            def locate():
+                output(*IOS, "io", udid, "screenshot", row_png)
+                located = subprocess.run([str(OUT/"locate-text"),str(row_png),task_title],
+                                         text=True, capture_output=True)
+                return located.stdout.strip().split() if located.returncode == 0 else None
+            x,y = until("visible task title", locate, seconds=35)
+            output("baguette","tap","--udid",udid,"--x",x,"--y",y,"--width","10000","--height","10000")
+            until("task row requested its document",document_read.is_set,seconds=10)
+            path = OUT / "ios-task-document.png"
+            def inline():
+                output(*IOS, "io", udid, "screenshot", path)
+                shot = Shot(path)
+                reds = [y for y in range(0,shot.height,8) if near(shot.pixel(shot.width//2,y),(255,0,0))]
+                return len(reds)*8 > shot.height//8 and len(reds)*8 < shot.height*2//3
+            until("WASM rendered inside the task sheet",inline,seconds=40)
+            assert subprocess.run([str(OUT/"locate-text"),str(path),"Document smoke"]).returncode == 0
+            output("baguette","tap","--udid",udid,"--label","Done")
+            until("returned to task list",locate,seconds=12)
+            print(f"iOS task-row tap opened Markdown with inline WASM and closed to Tasks: {path}")
         finally:
             server.shutdown()
             thread.join()
@@ -285,6 +322,9 @@ def ios(wasm=False):
         udid = output(*IOS, "create", name, phone["identifier"], runtime["identifier"]).decode().strip()
         already_booted = False
 
+    if wasm:
+        run("xcrun","clang","-fobjc-arc", ROOT/"scripts/locate-text.m","-framework","Foundation",
+            "-framework","Vision","-framework","CoreGraphics","-o",OUT/"locate-text")
     if not already_booted:
         run(*IOS, "boot", udid)
     try:

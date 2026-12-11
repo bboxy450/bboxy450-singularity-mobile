@@ -1024,6 +1024,13 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
+        #[cfg(target_os = "ios")]
+        if let Some((swarm, id, title)) = self.inbox.open_task.take()
+            && let Some(pair) = self.pair.clone()
+        {
+            self.stop_scrolling();
+            crate::document::open(pair, swarm, id, title);
+        }
         if let Some(id) = self.inbox.open.take() {
             self.open_seat(id);
         }

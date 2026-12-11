@@ -577,6 +577,7 @@ pub(crate) struct Inbox {
     pub(crate) dark: bool,
     /// A harness seat the operator tapped; the app takes it and opens the seat.
     pub(crate) open: Option<String>,
+    pub(crate) open_task: Option<(String, String, String)>,
     /// What this Mac can spawn; absent until it says, and then nothing can be created.
     catalog: Option<Value>,
     /// The open control sheet.
@@ -611,6 +612,7 @@ pub(crate) enum Action {
     Activate(String),
     /// Fold or open Tasks (0) or Chat (1).
     Panel(usize),
+    Task(String, String, String),
     /// Write a message to every seat of this swarm.
     Write(String),
 }
@@ -842,6 +844,7 @@ impl Inbox {
             scroll_limit: std::cell::Cell::new(0.),
             dark: true,
             open: None,
+            open_task: None,
             catalog: None,
             sheet: None,
             sheet_scroll: 0.,
@@ -1784,6 +1787,10 @@ impl Inbox {
                 }
                 return;
             }
+            Action::Task(swarm, id, title) => {
+                self.open_task = Some((swarm.clone(), id.clone(), title.clone()));
+                return;
+            }
             Action::Write(swarm) => {
                 self.focus = None;
                 self.compose = Some(Compose::Swarm(swarm.clone()));
@@ -1851,6 +1858,7 @@ impl Inbox {
             | Action::Dismiss
             | Action::Activate(_)
             | Action::Panel(_)
+            | Action::Task(..)
             | Action::Write(_) => return,
             Action::Submit(_) => match question.form() {
                 Form::Text => json!(draft),
@@ -2143,6 +2151,13 @@ impl Inbox {
                     let placed = Rect::new(x, top + r.y, width, r.h);
                     if key.ends_with("/head") {
                         controls.push((placed, Action::Panel(usize::from(*chat))));
+                    } else if cfg!(any(test, target_os = "ios")) && !*chat
+                        && let Some(index) = key.strip_prefix('e').and_then(|n| n.parse::<usize>().ok())
+                        && let Some(board) = self.board.as_ref().filter(|b| Some(&b.swarm) == self.active.as_ref())
+                        && let Some(task) = board.tasks.get(index)
+                        && let Some(id) = task["id"].as_str()
+                    {
+                        controls.push((placed, Action::Task(board.swarm.clone(), id.to_owned(), task["title"].as_str().unwrap_or("Task").to_owned())));
                     } else if key == "write"
                         && let Some(swarm) = &self.active
                     {
@@ -2896,6 +2911,9 @@ mod tests {
             assert!(texts.contains(want), "{want} missing from {texts}");
         }
         assert!(!texts.contains("unknown"), "every author has a role: {texts}");
+        let row = centre(&frame, |a| matches!(a, Action::Task(_, id, _) if id == "T1"));
+        inbox.act(frame.hit(row).unwrap());
+        assert_eq!(inbox.open_task.take(), Some(("W1".into(), "T1".into(), "Fix the header".into())));
         // Folding Tasks hides its rows.
         let fold = centre(&frame, |a| matches!(a, Action::Panel(0)));
         inbox.act(frame.hit(fold).unwrap());

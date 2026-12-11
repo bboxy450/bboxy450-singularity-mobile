@@ -74,6 +74,8 @@ static UIViewController *top_controller(void) {
     return top;
 }
 
+#import "TaskDocument.h"
+
 static bool shell_is_dark(void) {
     UITraitCollection *traits = connected != nil ? connected.traitCollection
                                                  : UIScreen.mainScreen.traitCollection;
@@ -274,6 +276,7 @@ static void shell_voice(bool start) {
 @end
 
 int main(void) {
+    bboxy_doc_register((BboxyDocumentUI){bboxy_doc_open, bboxy_doc_sections, bboxy_doc_input, bboxy_doc_frame, bboxy_doc_error});
     bboxy450_ios_shell(shell_is_dark, shell_attach, shell_voice);
     bboxy450_ios_main();
     return 0;

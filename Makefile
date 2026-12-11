@@ -114,7 +114,7 @@ test-licenses:
 	cmp LICENSE vendor/bboxy450-term/LICENSE
 	test -s vendor/bboxy450-term/crates/bbt-render/tests/fonts/OFL.txt
 	@for source in Makefile Cargo.toml rust-toolchain.toml crates/*/Cargo.toml \
-	  crates/*/src/*.rs crates/*/examples/*.rs apps/ios/main.m apps/ios/Info.plist \
+	  crates/*/src/*.rs crates/*/examples/*.rs apps/ios/main.m apps/ios/TaskDocument.h scripts/locate-text.m apps/ios/Info.plist \
 	  apps/android/AndroidManifest.xml scripts/*.py docs/*.md scripts/*.sh verification/coverage.toml; do \
 	    grep -Fq 'https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md' "$$source" \
 	      || { echo "Missing attribution notice: $$source" >&2; exit 1; }; \

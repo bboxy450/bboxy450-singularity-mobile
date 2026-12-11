@@ -162,6 +162,38 @@ macro_rules! scroll_lifecycle {
 scroll_lifecycle!(ScrollLifecycle, false);
 scroll_lifecycle!(BrokenScrollTouchCancellation, momentum);
 
+// A delivery races with closing or replacing a sheet. Identity equality is
+// abstracted by the current flag on the delivered frame, independent of task ID.
+macro_rules! document_frames {
+    ($name:ident, $accept_stale:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    open: bool = false;
+                    stale_frame: bool = false;
+                }
+                events { Open; Close; CurrentFrame; PreviousFrame; }
+                on Open {
+                    case replace when true => { set open = true; set stale_frame = false; }
+                }
+                on Close {
+                    case dismiss when true => { set open = false; set stale_frame = false; }
+                }
+                on CurrentFrame {
+                    case deliver when true => { preserve open, stale_frame; }
+                }
+                on PreviousFrame {
+                    case deliver when true => { preserve open; set stale_frame = $accept_stale; }
+                }
+                #[invariant(id = "DOCUMENT-IDENTITY")]
+                fn visible_frame_belongs_to_sheet() { !stale_frame }
+            }
+        }
+    }
+}
+document_frames!(DocumentFrames, false);
+document_frames!(BrokenDocumentFrames, open);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -178,6 +210,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     export(ScrollLifecycle::model(), "pass", root, &mut manifest)?;
     export(BrokenScrollTouchCancellation::model(), "safety", root, &mut manifest)?;
+    export(DocumentFrames::model(), "pass", root, &mut manifest)?;
+    export(BrokenDocumentFrames::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }

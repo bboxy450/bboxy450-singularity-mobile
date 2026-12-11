@@ -54,6 +54,25 @@ pub(crate) fn dial(pair: &Pair) -> Result<(BufReader<TcpStream>, TcpStream), Str
     Ok((reader, stream))
 }
 
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn task_document(pair: &Pair, swarm: &str, id: &str) -> Result<String, String> {
+    let (mut reader, mut stream) = dial(pair)?;
+    request(&mut stream, &json!({"task_document":{"swarm":swarm,"id":id}}))?;
+    reader.get_ref().set_read_timeout(Some(Duration::from_secs(12))).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    reader.by_ref().take(4 * 1024 * 1024 + 1).read_line(&mut line).map_err(|e| e.to_string())?;
+    if !line.ends_with('\n') || line.len() > 4 * 1024 * 1024 { return Err("Invalid task response".into()); }
+    let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let doc = &reply["task_document"];
+    if let Some(reason) = doc["error"].as_str() { return Err(reason.into()); }
+    if doc["id"].as_str() != Some(id) || doc["swarm"].as_str() != Some(swarm) {
+        return Err("Task unavailable. Check the pairing and update the Mac app.".into());
+    }
+    let mut text = doc["body"].as_str().ok_or("Missing task body")?.to_owned();
+    if doc["truncated"] == true { text.push_str("\n\n_The Mac returned a shortened document._"); }
+    Ok(text)
+}
+
 fn request(stream: &mut TcpStream, value: &Value) -> Result<(), String> {
     let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -167,7 +186,7 @@ impl ArtifactWatch {
     }
 }
 
-fn read_artifact(
+pub(crate) fn read_artifact(
     pair: &Pair,
     link: &ArtifactLink,
     known: Option<u64>,
