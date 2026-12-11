@@ -113,3 +113,4 @@ commit and the TestFlight state you saw.
 | 2026-12-09 | 0.1.0 (23) | b1e7426 | Uploaded (\`EXPORT SUCCEEDED\`, exit 0). |
 | 2026-12-09 | 0.1.0 (25) | d5f00a2 | Uploaded (`EXPORT SUCCEEDED`, exit 0). |
 | 2026-12-09 | 0.1.0 (27) | 2bae027 | Uploaded (`EXPORT SUCCEEDED`, exit 0). |
+| 2026-12-11 | 0.1.0 (31) | 9ca52bc9 | Uploaded (`EXPORT SUCCEEDED`, exit 0). Task documents include running WASM. |
