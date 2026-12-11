@@ -68,7 +68,7 @@ fn sections(body: &str, swarm: &str) -> (Vec<Value>, Vec<ArtifactLink>) {
 mod ios {
     use super::*;
     use crate::{link::Pair, relay};
-    use bboxy450_wasm::{Cart, Input, Limits, render::Renderer};
+    use bboxy450_wasm::{Cart, Input, render::Renderer};
     use std::{
         ffi::{CString, c_char},
         sync::atomic::{AtomicU64, Ordering},
@@ -184,7 +184,7 @@ mod ios {
                         if !current(g) {
                             return Ok(());
                         }
-                        let mut cart = Cart::new(&bytes, &[], Limits::display_worker())
+                        let mut cart = Cart::new(&bytes, &[], crate::cartridge::mobile_limits())
                             .map_err(|e| e.to_string())?;
                         cart.init().map_err(|e| e.to_string())?;
                         let meta = bboxy450_wasm::meta(&bytes);

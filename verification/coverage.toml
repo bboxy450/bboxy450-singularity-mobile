@@ -6,9 +6,10 @@
 
 [[crate]]
 name = "bboxy450-term-mobile"
-models = ["InboxLifecycle", "BrokenSurfaceRetention", "ScrollLifecycle", "BrokenScrollTouchCancellation", "DocumentFrames", "BrokenDocumentFrames", "DraftPaste", "BrokenDraftPaste", "InlineFrames", "BrokenInlineFrames", "RecentChat", "BrokenRecentChat"]
+models = ["InboxLifecycle", "BrokenSurfaceRetention", "ScrollLifecycle", "BrokenScrollTouchCancellation", "DocumentFrames", "BrokenDocumentFrames", "DraftPaste", "BrokenDraftPaste", "InlineFrames", "BrokenInlineFrames", "RecentChat", "BrokenRecentChat", "FullscreenPlayer", "BrokenFullscreenPlayer"]
 source = ["crates/bboxy450-term-mobile/src/mobile.rs", "crates/bboxy450-term-mobile/src/inbox.rs", "crates/bboxy450-term-mobile/src/link.rs", "crates/bboxy450-term-mobile/src/relay.rs", "crates/bboxy450-term-mobile/src/seat.rs", "crates/bboxy450-term-mobile/src/scroll.rs", "crates/bboxy450-term-mobile/src/document.rs", "apps/ios/TaskDocument.h", "apps/ios/main.m", "crates/bboxy450-term-mobile/src/mobile_inline.rs", "crates/bboxy450-term-mobile/src/cartridge.rs"]
 implementation_only = [
+  "FullscreenPlayer tracks one selected running cartridge. Expanding and restoring present the same instance. The broken control recreates it after input. Touch hit testing, safe-area sizing, Metal rendering and task document view placement are simulator checks.",
   "RecentChat abstracts omitted item sequences in two user turns. The worker computes the cursor from the concrete replay. Session resets and live delivery follow the harness gateway. ios-history-smoke checks a completed chat after 24 hidden items, two visible replies and both Done receipts. iOS interpreter speed is a simulator/device measurement.",
   "InlineFrames abstracts one in-flight completion by whether its receiver belongs to the visible entry. Leaving drops that receiver, including on seat changes. Other entries, geometry, network timings and Metal paint are implementation checks.",
   "DraftPaste follows one UIKit item-provider completion across any number of focus changes (including returning to the same draft). The main thread owns focus and Rust drains deliveries on its event loop. No completion is assumed if the provider fails. Pasteboard access, actual editor hit-testing and input routing are implementation checks.",

@@ -26,7 +26,8 @@ expected = {"InboxLifecycle": "pass", "BrokenSurfaceRetention": "safety",
             "DocumentFrames": "pass", "BrokenDocumentFrames": "safety",
              "DraftPaste": "pass", "BrokenDraftPaste": "safety",
              "InlineFrames": "pass", "BrokenInlineFrames": "safety",
-             "RecentChat": "pass", "BrokenRecentChat": "safety"}
+             "RecentChat": "pass", "BrokenRecentChat": "safety",
+             "FullscreenPlayer": "pass", "BrokenFullscreenPlayer": "safety"}
 
 
 def run():

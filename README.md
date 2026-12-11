@@ -17,7 +17,9 @@ phone watches and steers.
   The selected swarm also shows assigned tasks below their seats. Tap a row to
   open the same document.
 - **WASM replies on iPhone.** A cartridge in an assistant reply runs in the
-  transcript. Tap its frame to give it keyboard focus.
+  transcript. Tap its frame to give it keyboard focus. In a reply or task
+  document, tap **Fullscreen** on the game. **Exit Fullscreen** returns to the
+  same spot with the game still running.
 - **Other seats** get a message box; the text goes to the seat as your message.
 - **Paste on iPhone.** Tap a draft to focus it. Touch and hold the input, then tap
   **Paste**, or use **Command-V** on a hardware keyboard. Pasted text stays in the

@@ -972,6 +972,17 @@ impl App {
             gesture.sideways = dx.abs() > dy.abs() * 1.5;
         }
         let (dragging, sideways) = (gesture.dragging, gesture.sideways);
+        #[cfg(target_os = "ios")]
+        if self.inline.expanded() {
+            if touch.phase == TouchPhase::Ended && !dragging {
+                self.inline.tap(point);
+            }
+            if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.gesture = None;
+            }
+            window.request_redraw();
+            return;
+        }
         let local = [point[0] - layout.view.x, point[1] - layout.view.y];
         match touch.phase {
             TouchPhase::Moved | TouchPhase::Ended if dragging && !sideways => {
@@ -1582,7 +1593,7 @@ impl ApplicationHandler for App {
                     Some(mut layout) => {
                         #[cfg(target_os = "ios")]
                         if let Some(pair) = &self.pair {
-                            self.inline.paint(pair, &mut layout.list, &mut layout.over, layout.view);
+                            self.inline.paint(pair, &mut layout.list, &mut layout.over, layout.view, screen, safe);
                         }
                         let images = self.seat.as_ref().map_or(&[][..], |s| &s.shot.images[..]);
                         let Some(display) = &mut self.display else {

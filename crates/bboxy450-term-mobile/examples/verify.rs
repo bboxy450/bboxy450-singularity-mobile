@@ -367,6 +367,38 @@ macro_rules! recent_chat {
 recent_chat!(RecentChat, false);
 recent_chat!(BrokenRecentChat, true);
 
+macro_rules! fullscreen_player {
+    ($name:ident, $restart:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    expanded: bool = false;
+                    progressed: bool = false;
+                    lost_progress: bool = false;
+                }
+                events { Play; Toggle; }
+                on Play {
+                    case input when true => {
+                        set progressed = true;
+                        preserve expanded, lost_progress;
+                    }
+                }
+                on Toggle {
+                    case present when true => {
+                        set expanded = !expanded;
+                        set lost_progress = lost_progress || (progressed && $restart);
+                        set progressed = progressed && !$restart;
+                    }
+                }
+                #[invariant(id = "FULLSCREEN-PLAYER")]
+                fn resizing_preserves_gameplay() { !lost_progress }
+            }
+        }
+    }
+}
+fullscreen_player!(FullscreenPlayer, false);
+fullscreen_player!(BrokenFullscreenPlayer, true);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args()
         .nth(1)
@@ -391,6 +423,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(BrokenInlineFrames::model(), "safety", root, &mut manifest)?;
     export(RecentChat::model(), "pass", root, &mut manifest)?;
     export(BrokenRecentChat::model(), "safety", root, &mut manifest)?;
+    export(FullscreenPlayer::model(), "pass", root, &mut manifest)?;
+    export(BrokenFullscreenPlayer::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;
     Ok(())
 }

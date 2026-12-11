@@ -98,9 +98,18 @@ fn inline(items: &mut [Inline], swarm: &str) {
 #[derive(Default)]
 pub(super) struct Cartridges {
     entries: HashMap<ArtifactLink, Entry>,
-    visible: Vec<(ArtifactLink, Rect, Rect)>,
+    visible: Vec<Site>,
+    expanded: Option<ArtifactLink>,
     focus: Option<ArtifactLink>,
 }
+#[derive(Clone)]
+struct Site {
+    link: ArtifactLink,
+    picture: Rect,
+    visible: Rect,
+    button: Rect,
+}
+
 struct Entry {
     cart: OpenCartridge,
     texture: Arc<Mutex<Option<Texture>>>,
@@ -110,7 +119,27 @@ struct Texture {
     image: wgpu::Texture,
 }
 
+impl Entry {
+    fn picture(&self) -> Option<ImageAsset> {
+        let worker = self.cart.worker.as_ref()?;
+        Some(ImageAsset {
+            key: "cartridge-frame".into(),
+            width: SIZE[0] as u32,
+            height: SIZE[1] as u32,
+            retained: Some(texture_picture(
+                self.texture.clone(),
+                worker.picture.clone(),
+            )),
+            revision: None,
+        })
+    }
+}
+
 impl Cartridges {
+    pub(super) fn expanded(&self) -> bool {
+        self.expanded.is_some()
+    }
+
     pub(super) fn focused(&self) -> bool {
         self.focus.is_some()
     }
@@ -122,22 +151,42 @@ impl Cartridges {
     }
 
     pub(super) fn tap(&mut self, at: [f32; 2]) -> bool {
+        if let Some(site) = self.visible.iter().rev().find(|site| hit(site.button, at)) {
+            let link = site.link.clone();
+            self.expanded = self.expanded.is_none().then(|| link.clone());
+            self.focus = Some(link);
+            self.visible.clear();
+            return true;
+        }
         let site = self
             .visible
             .iter()
             .rev()
-            .find(|(_, _, visible)| hit(*visible, at))
+            .find(|site| hit(site.visible, at))
             .cloned();
-        if let Some(cart) = self.input() {
-            cart.input.keys.clear();
-        }
-        self.focus = site.as_ref().map(|(link, _, _)| link.clone());
-        let Some((link, bounds, _)) = site else {
+        let Some(site) = site else {
+            if self.expanded() {
+                return true;
+            }
+            if let Some(cart) = self.input() {
+                cart.input.keys.clear();
+            }
+            self.focus = None;
             return false;
         };
-        let cart = &mut self.entries.get_mut(&link).expect("visible cartridge").cart;
-        cart.input.x = (at[0] - bounds.x) * SIZE[0] / bounds.w;
-        cart.input.y = (at[1] - bounds.y) * SIZE[1] / bounds.h;
+        if self.focus.as_ref() != Some(&site.link)
+            && let Some(cart) = self.input()
+        {
+            cart.input.keys.clear();
+        }
+        self.focus = Some(site.link.clone());
+        let cart = &mut self
+            .entries
+            .get_mut(&site.link)
+            .expect("visible cartridge")
+            .cart;
+        cart.input.x = (at[0] - site.picture.x) * SIZE[0] / site.picture.w;
+        cart.input.y = (at[1] - site.picture.y) * SIZE[1] / site.picture.h;
         cart.input.tap = true;
         true
     }
@@ -148,8 +197,56 @@ impl Cartridges {
         list: &mut DrawList,
         over: &mut DrawList,
         view: Rect,
+        screen: Rect,
+        safe: Rect,
     ) {
         self.visible.clear();
+        if let Some(link) = self.expanded.as_ref()
+            && let Some(entry) = self.entries.get_mut(link)
+        {
+            list.primitives.clear();
+            over.primitives.clear();
+            list.rect(screen, 0., Color::hex("#0b0b10"));
+            let bar = Rect::new(safe.x, safe.y, safe.w, 44.);
+            let height = (safe.h - bar.h).max(1.);
+            let scale = (safe.w / SIZE[0]).min(height / SIZE[1]);
+            let (w, h) = (SIZE[0] * scale, SIZE[1] * scale);
+            let picture = Rect::new(
+                safe.x + (safe.w - w) / 2.,
+                bar.bottom() + (height - h) / 2.,
+                w,
+                h,
+            );
+            entry.cart.advance(Rect::new(0., 0., SIZE[0], SIZE[1]));
+            if let Some(image) = entry.picture() {
+                list.push(Prim::Image {
+                    rect: picture,
+                    image: image.source(),
+                    radius: 0.,
+                });
+            } else {
+                bar_label(
+                    list,
+                    [picture.x + 12., picture.y + 12.],
+                    entry
+                        .cart
+                        .message
+                        .as_deref()
+                        .unwrap_or("Loading WASM artifact"),
+                    13.,
+                    500,
+                    Color::hex("#a9bad5"),
+                );
+            }
+            let button = fullscreen_button(over, bar, true);
+            self.visible.push(Site {
+                link: link.clone(),
+                picture,
+                visible: picture,
+                button,
+            });
+            return;
+        }
         let mut painted = HashSet::new();
         for list in [list, over] {
             let mut placeholders = DrawList::default();
@@ -165,7 +262,7 @@ impl Cartridges {
                 if visible.w <= 0. || visible.h <= 0. {
                     return;
                 }
-                self.visible.push((link.clone(), rect, visible));
+
                 let entry = self.entries.entry(link.clone()).or_insert_with(|| {
                     let mut cart = OpenCartridge::new(link.id.clone());
                     match ArtifactWatch::start(pair.clone(), link.clone(), wake) {
@@ -177,20 +274,11 @@ impl Cartridges {
                         texture: Arc::default(),
                     }
                 });
-                if painted.insert(link) {
+                if painted.insert(link.clone()) {
                     entry.cart.advance(Rect::new(0., 0., SIZE[0], SIZE[1]));
                 }
-                if let Some(worker) = &entry.cart.worker {
-                    let picture = texture_picture(entry.texture.clone(), worker.picture.clone());
-                    *source = ImageAsset {
-                        key: "cartridge-frame".into(),
-                        width: SIZE[0] as u32,
-                        height: SIZE[1] as u32,
-                        retained: Some(picture),
-                        revision: None,
-                    }
-                    .source()
-                    .with_opacity(opacity);
+                if let Some(image) = entry.picture() {
+                    *source = image.source().with_opacity(opacity);
                 } else {
                     placeholders.clip(visible, [0.; 4]);
                     placeholders.rect(rect, 6., Color::hex("#151d2a"));
@@ -208,6 +296,13 @@ impl Cartridges {
                     );
                     placeholders.unclip();
                 }
+                let button = fullscreen_button(&mut placeholders, visible, false);
+                self.visible.push(Site {
+                    link,
+                    picture: rect,
+                    visible,
+                    button,
+                });
             });
             list.primitives.extend(placeholders.primitives);
         }
@@ -220,6 +315,32 @@ impl Cartridges {
             self.focus = None;
         }
     }
+}
+
+fn fullscreen_button(list: &mut DrawList, visible: Rect, expanded: bool) -> Rect {
+    let width = visible.w.min(if expanded { 138. } else { 102. });
+    let button = Rect::new(
+        visible.right() - width,
+        visible.y,
+        width,
+        visible.h.min(44.),
+    );
+    list.clip(button, [0.; 4]);
+    list.rect(button, 5., Color::hex("#262932"));
+    bar_label(
+        list,
+        [button.x + 12., button.y + 12.],
+        if expanded {
+            "Exit Fullscreen"
+        } else {
+            "Fullscreen"
+        },
+        14.,
+        600,
+        Color::hex("#f2f3f6"),
+    );
+    list.unclip();
+    button
 }
 
 fn intersection(a: Rect, b: Rect) -> Rect {

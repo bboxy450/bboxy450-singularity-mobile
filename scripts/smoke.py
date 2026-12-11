@@ -291,6 +291,16 @@ def paired_artifact_smoke(udid, fixture):
                 return len(reds)*8 > shot.height//8 and len(reds)*8 < shot.height*2//3
             until("WASM rendered inside the task sheet",inline,seconds=40)
             assert subprocess.run([str(OUT/"locate-text"),str(path),"Document smoke"]).returncode == 0
+            output("baguette", "tap", "--udid", udid, "--label", "Fullscreen")
+            expanded = OUT / "ios-task-fullscreen.png"
+            def expanded_sky():
+                output(*IOS, "io", udid, "screenshot", expanded)
+                shot = Shot(expanded)
+                return all(near(shot.pixel(x, shot.height // 2), (255, 0, 0))
+                           for x in (3, shot.width // 2, shot.width - 4))
+            until("task game fills the width in fullscreen", expanded_sky, seconds=20)
+            output("baguette", "tap", "--udid", udid, "--label", "Exit Fullscreen")
+            until("running game returned inline", inline, seconds=20)
             output("baguette","tap","--udid",udid,"--label","Done")
             until("returned to task list",locate,seconds=12)
             print(f"iOS task-row tap opened Markdown with inline WASM and closed to Tasks: {path}")

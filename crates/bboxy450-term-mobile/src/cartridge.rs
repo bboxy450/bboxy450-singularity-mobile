@@ -15,6 +15,10 @@ pub(crate) const MAX_BYTES: usize = 16 << 20;
 // exceed the desktop display budget, especially when iOS deschedules the app.
 const PHONE_CALL_BUDGET: Duration = Duration::from_secs(8);
 
+pub(crate) fn mobile_limits() -> Limits {
+    Limits { call: PHONE_CALL_BUDGET, ..Limits::display_worker() }
+}
+
 fn call_error(stage: &str, error: Error) -> String {
     match error {
         Error::Timeout => format!("{stage} exceeded {} seconds", PHONE_CALL_BUDGET.as_secs()),
@@ -40,7 +44,7 @@ impl Cartridge {
         std::thread::Builder::new()
             .name("artifact-frame".into())
             .spawn(move || {
-                let limits = Limits { call: PHONE_CALL_BUDGET, ..Limits::display_worker() };
+                let limits = mobile_limits();
                 let start = Instant::now();
                 let mut cart = match Cart::new(&bytes, &[], limits)
                     .map_err(|error| call_error("Loading cartridge", error))

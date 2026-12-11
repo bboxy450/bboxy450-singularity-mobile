@@ -10,6 +10,7 @@ extern void bboxy_doc_closed(uint64_t generation);
 @interface BboxyArtifactView : UIImageView
 @property CGPoint pointer;
 @property(nonatomic,strong) NSLayoutConstraint *aspect;
+@property(nonatomic,weak) UIStackView *inlineGroup;
 @property BOOL down;
 @property BOOL tapped;
 @property uint32_t key;
@@ -19,7 +20,12 @@ extern void bboxy_doc_closed(uint64_t generation);
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (void)point:(UITouch *)touch {
     CGPoint point = [touch locationInView:self];
-    self.pointer = CGPointMake(point.x / MAX(1,self.bounds.size.width), point.y / MAX(1,self.bounds.size.height));
+    CGSize size = self.image.size;
+    if (size.width <= 0 || size.height <= 0) return;
+    CGFloat scale = MIN(self.bounds.size.width / size.width, self.bounds.size.height / size.height);
+    CGFloat w = MAX(1, size.width * scale), h = MAX(1, size.height * scale);
+    self.pointer = CGPointMake((point.x - (self.bounds.size.width - w) / 2) / w,
+                               (point.y - (self.bounds.size.height - h) / 2) / h);
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [self becomeFirstResponder]; [self point:touches.anyObject]; self.down = YES; self.tapped = YES;
@@ -47,6 +53,8 @@ extern void bboxy_doc_closed(uint64_t generation);
 @interface BboxyTaskDocument : UIViewController
 @property uint64_t generation;
 @property(nonatomic,strong) UIScrollView *scroll;
+@property(nonatomic,strong) BboxyArtifactView *expanded;
+@property(nonatomic,strong) UIView *fullscreen;
 @property(nonatomic,strong) UIStackView *stack;
 @property(nonatomic,strong) NSMutableDictionary<NSNumber *,BboxyArtifactView *> *artifacts;
 @end
@@ -78,8 +86,58 @@ extern void bboxy_doc_closed(uint64_t generation);
     self.artifacts = [NSMutableDictionary dictionary];
     UILabel *loading = [UILabel new]; loading.text = @"Loading task…"; [self.stack addArrangedSubview:loading];
 }
+- (UIButton *)control:(NSString *)title action:(void (^)(void))action {
+    UIButtonConfiguration *config = [UIButtonConfiguration tintedButtonConfiguration];
+    config.title = title;
+    UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:
+        [UIAction actionWithHandler:^(__kindof UIAction *sender) { action(); }]];
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    return button;
+}
+- (void)restoreInline {
+    BboxyArtifactView *view = self.expanded;
+    if (!view) return;
+    [view removeFromSuperview];
+    [view.inlineGroup addArrangedSubview:view];
+    view.aspect.active = YES;
+    [self.fullscreen removeFromSuperview];
+    self.fullscreen = nil;
+    self.expanded = nil;
+    [view becomeFirstResponder];
+}
+- (void)expand:(NSNumber *)slot {
+    BboxyArtifactView *view = self.artifacts[slot];
+    if (!view || self.expanded) return;
+    self.expanded = view;
+    UIView *parent = self.navigationController.view;
+    UIView *overlay = [[UIView alloc] initWithFrame:parent.bounds];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.backgroundColor = UIColor.blackColor;
+    [parent addSubview:overlay];
+    self.fullscreen = overlay;
+    __weak BboxyTaskDocument *document = self;
+    UIButton *exit = [self control:@"Exit Fullscreen" action:^{ [document restoreInline]; }];
+    exit.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:exit];
+    view.aspect.active = NO;
+    [view removeFromSuperview];
+    view.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:view];
+    UILayoutGuide *safe = overlay.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [exit.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [exit.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+        [view.topAnchor constraintEqualToAnchor:exit.bottomAnchor],
+        [view.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [view.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor]
+    ]];
+    [view becomeFirstResponder];
+}
 - (void)display:(NSArray *)sections {
     [self loadViewIfNeeded];
+    [self restoreInline];
+    [self.artifacts removeAllObjects];
     for (UIView *view in self.stack.arrangedSubviews) [view removeFromSuperview];
     for (NSDictionary *section in sections) {
         NSNumber *slot = section[@"artifact"];
@@ -87,7 +145,14 @@ extern void bboxy_doc_closed(uint64_t generation);
             BboxyArtifactView *view = [BboxyArtifactView new];
             view.userInteractionEnabled = YES; view.isAccessibilityElement = YES; view.accessibilityLabel = @"Interactive WASM artifact";
             view.backgroundColor = UIColor.secondarySystemBackgroundColor;
-            [self.stack addArrangedSubview:view];
+            view.contentMode = UIViewContentModeScaleAspectFit;
+            UIStackView *group = [UIStackView new];
+            group.axis = UILayoutConstraintAxisVertical;
+            __weak BboxyTaskDocument *document = self;
+            [group addArrangedSubview:[self control:@"Fullscreen" action:^{ [document expand:slot]; }]];
+            [group addArrangedSubview:view];
+            view.inlineGroup = group;
+            [self.stack addArrangedSubview:group];
             view.aspect = [view.heightAnchor constraintEqualToAnchor:view.widthAnchor multiplier:240./384.];
             view.aspect.active = YES;
             self.artifacts[slot] = view;
@@ -109,6 +174,7 @@ void bboxy_doc_open(uint64_t g, const char *title) {
     document.title = [NSString stringWithUTF8String:title];
     visibleDocument = document;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:document];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [top_controller() presentViewController:nav animated:YES completion:nil];
 }
 void bboxy_doc_sections(uint64_t g, const char *json) {
@@ -124,7 +190,7 @@ bool bboxy_doc_input(uint64_t g, size_t slot, float *x, float *y, bool *down, bo
         BboxyTaskDocument *doc = visibleDocument;
         BboxyArtifactView *view = doc.artifacts[@(slot)];
         if (doc.generation != g || !view.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-        visible = CGRectIntersectsRect([view convertRect:view.bounds toView:doc.scroll],doc.scroll.bounds);
+        visible = doc.expanded ? doc.expanded == view : CGRectIntersectsRect([view convertRect:view.bounds toView:doc.scroll],doc.scroll.bounds);
         if (!visible) return;
         *x = view.pointer.x; *y = view.pointer.y; *down = view.down;
         *tap = view.tapped; view.tapped = NO; *key = view.key; view.key = 0;
@@ -145,7 +211,7 @@ void bboxy_doc_frame(uint64_t g, size_t slot, const uint8_t *rgba, uint32_t w, u
                 if (fabs(view.aspect.multiplier - ratio) > 0.0001) {
                     view.aspect.active = NO;
                     view.aspect = [view.heightAnchor constraintEqualToAnchor:view.widthAnchor multiplier:ratio];
-                    view.aspect.active = YES;
+                    view.aspect.active = visibleDocument.expanded != view;
                 }
                 view.image = [UIImage imageWithCGImage:image];
             });
