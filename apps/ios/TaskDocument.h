@@ -91,7 +91,7 @@ extern void bboxy_doc_closed(uint64_t generation);
     config.title = title;
     UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:
         [UIAction actionWithHandler:^(__kindof UIAction *sender) { action(); }]];
-    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [button.heightAnchor constraintEqualToConstant:44].active = YES;
     return button;
 }
 - (void)restoreInline {
