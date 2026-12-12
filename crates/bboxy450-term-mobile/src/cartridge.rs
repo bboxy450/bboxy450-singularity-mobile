@@ -208,6 +208,29 @@ impl Cartridge {
     }
 }
 
+/// The full-screen player's stage, in points: the safe area below the Back bar. The guest's
+/// width and height, its picture and its touch all use this one rectangle, so nothing it draws
+/// sits under the status bar, the notch, the home indicator or the bar, in either orientation.
+pub(crate) fn stage(safe: bbt_ui_model::layout::Rect, bar: f32) -> bbt_ui_model::layout::Rect {
+    bbt_ui_model::layout::Rect::new(safe.x, safe.y + bar, safe.w.max(1.), (safe.h - bar).max(1.))
+}
+
+/// `stage` in whole pixels `[x, y, w, h]` of a `surface` that many pixels big, at `scale`
+/// pixels per point; never empty and never past the surface's edge.
+pub(crate) fn stage_pixels(stage: bbt_ui_model::layout::Rect, scale: f32, surface: [u32; 2]) -> [u32; 4] {
+    let [sw, sh] = [surface[0].max(1), surface[1].max(1)];
+    let x = ((stage.x * scale).round().max(0.) as u32).min(sw - 1);
+    let y = ((stage.y * scale).round().max(0.) as u32).min(sh - 1);
+    let w = ((stage.w * scale).round().max(1.) as u32).min(sw - x);
+    let h = ((stage.h * scale).round().max(1.) as u32).min(sh - y);
+    [x, y, w, h]
+}
+
+/// A screen point (in points) in the stage's own top-left coordinates.
+pub(crate) fn on_stage(stage: bbt_ui_model::layout::Rect, at: [f32; 2]) -> [f32; 2] {
+    [at[0] - stage.x, at[1] - stage.y]
+}
+
 /// What one finger does on a cartridge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Contact {
@@ -437,6 +460,27 @@ mod tests {
         assert_eq!((view.revision, view.refused.as_deref()), (Some((3, true)), None));
         frame(&mut view, &held);
         assert_eq!(seen(&view), (3, 5, 1, 5));
+    }
+
+    #[test]
+    fn the_stage_is_the_safe_area_below_the_bar_in_portrait_and_landscape() {
+        use bbt_ui_model::layout::Rect;
+        // Portrait 390 x 844 at 3x: 47 points of status bar, 34 of home indicator.
+        let portrait = stage(Rect::new(0., 47., 390., 763.), 40.);
+        assert_eq!((portrait.x, portrait.y, portrait.w, portrait.h), (0., 87., 390., 723.));
+        assert_eq!(stage_pixels(portrait, 3., [1170, 2532]), [0, 261, 1170, 2169]);
+        assert_eq!(on_stage(portrait, [195., 87.]), [195., 0.]);
+        assert_eq!(on_stage(portrait, [10., 810.]), [10., 723.], "the stage's bottom edge");
+        // Landscape 844 x 390: the notch and the rounded corners inset both sides.
+        let landscape = stage(Rect::new(47., 0., 750., 369.), 40.);
+        assert_eq!((landscape.x, landscape.y, landscape.w, landscape.h), (47., 40., 750., 329.));
+        assert_eq!(stage_pixels(landscape, 3., [2532, 1170]), [141, 120, 2250, 987]);
+        assert_eq!(on_stage(landscape, [47., 40.]), [0., 0.]);
+        // The guest's aspect is the stage's, not the screen's.
+        assert!((landscape.w / landscape.h - 2250. / 987.).abs() < 0.01);
+        // A stage that would spill past the surface is clipped, and never empty.
+        assert_eq!(stage_pixels(Rect::new(380., 830., 50., 50.), 3., [1170, 2532]), [1140, 2490, 30, 42]);
+        assert_eq!(stage_pixels(stage(Rect::new(0., 0., 10., 20.), 40.), 2., [20, 40]), [0, 39, 20, 1]);
     }
 
     #[test]

@@ -308,6 +308,8 @@ struct Display {
     config: wgpu::SurfaceConfiguration,
     chrome: ChromeRenderer,
     cartridge: Option<bboxy450_wasm::render::Renderer>,
+    /// The full-screen player draws here at its stage's size, then copies into the stage.
+    stage: Option<wgpu::Texture>,
     ready: bool,
 }
 
@@ -358,6 +360,10 @@ impl Display {
             queue,
             adapter_info: adapter.get_info(),
         };
+        // The cartridge's stage is copied into the frame.
+        if surface.get_capabilities(&adapter).usages.contains(wgpu::TextureUsages::COPY_DST) {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
         surface.configure(&context.device, &config);
         // The harness view's icons; the Inbox draws none of its own.
         let chrome = ChromeRenderer::with_context(
@@ -369,6 +375,7 @@ impl Display {
             config,
             chrome,
             cartridge: None,
+            stage: None,
             ready: false,
         })
     }
@@ -379,7 +386,7 @@ impl Display {
         list: &DrawList,
         over: Option<&DrawList>,
         images: &[Arc<Image>],
-        cartridge: Option<&[bboxy450_wasm::Draw]>,
+        cartridge: Option<(&[bboxy450_wasm::Draw], Rect)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let size = surface_size(window);
         if size.width == 0 || size.height == 0 {
@@ -427,11 +434,45 @@ impl Display {
             format: self.config.format,
         };
         self.chrome.begin_frame();
-        if let Some(draws) = cartridge {
+        if let Some((draws, stage)) = cartridge {
             let renderer = self.cartridge.get_or_insert_with(|| bboxy450_wasm::render::Renderer::new(
                 device.clone(), self.chrome.context.queue.clone(), self.config.format));
-            renderer.draw(&view, size.width, size.height, draws, window.scale_factor() as f32);
-            self.chrome.draw_overlay(list, target(), &mut encoder)?;
+            let scale = window.scale_factor() as f32;
+            if self.config.usage.contains(wgpu::TextureUsages::COPY_DST) {
+                // The guest renders at its stage's size and aspect, then lands in the stage;
+                // the cleared frame and the bar take the rest of the screen.
+                let [x, y, w, h] = crate::cartridge::stage_pixels(stage, scale, [size.width, size.height]);
+                let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+                if self.stage.as_ref().is_none_or(|t| t.size() != extent) {
+                    self.stage = Some(device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("cartridge stage"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    }));
+                }
+                let staged = self.stage.as_ref().unwrap();
+                self.chrome.draw(list, target(), &mut encoder)?;
+                renderer.encode(&mut encoder, &staged.create_view(&Default::default()), [w, h], draws, scale);
+                encoder.copy_texture_to_texture(
+                    staged.as_image_copy(),
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    extent,
+                );
+            } else {
+                // No copy into this surface: the guest takes the whole frame under the bar.
+                renderer.draw(&view, size.width, size.height, draws, scale);
+                self.chrome.draw_overlay(list, target(), &mut encoder)?;
+            }
         } else {
             self.chrome.draw(list, target(), &mut encoder)?;
         }
@@ -637,7 +678,8 @@ impl OpenCartridge {
         }
     }
 
-    fn advance(&mut self, screen: Rect) {
+    /// One frame for the guest, whose width and height are its `stage`'s.
+    fn advance(&mut self, stage: Rect) {
         // Completions first, so a finished replace frees the worker for the next revision.
         if let Some(active) = self.worker.as_mut() {
             while active.receive() {}
@@ -661,8 +703,8 @@ impl OpenCartridge {
             None => {}
         }
         let now = Instant::now();
-        self.input.w = screen.w;
-        self.input.h = screen.h;
+        self.input.w = stage.w;
+        self.input.h = stage.h;
         self.input.t = (now - self.opened).as_secs_f64();
         self.message = self.failure.clone();
         if let Some(active) = self.worker.as_mut() {
@@ -1420,6 +1462,7 @@ impl App {
             let (_,safe,scale) = viewport(window);
             let x = touch.location.x as f32 / scale;
             let y = touch.location.y as f32 / scale;
+            let stage = crate::cartridge::stage(safe, BAR);
             if touch.phase == TouchPhase::Started {
                 if cart.finger.is_some() { return; }
                 if x < safe.x + 80. && y >= safe.y && y < safe.y + BAR {
@@ -1430,7 +1473,7 @@ impl App {
                 cart.finger = Some(touch.id);
             }
             if cart.finger != Some(touch.id) { return; }
-            crate::cartridge::contact(&mut cart.input, contact_of(touch.phase), [x, y]);
+            crate::cartridge::contact(&mut cart.input, contact_of(touch.phase), crate::cartridge::on_stage(stage, [x, y]));
             if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                 cart.finger = None;
             }
@@ -1630,14 +1673,15 @@ impl ApplicationHandler for App {
                 let drawn = if let Some(cart) = self.cartridge.as_mut() {
                     #[cfg(target_os = "ios")]
                     shell::players(&[], 0);
-                    cart.advance(screen);
+                    let stage = crate::cartridge::stage(safe, BAR);
+                    cart.advance(stage);
                     let palette=Palette::of(self.inbox.dark);
                     let mut bar=DrawList::default();
                     bar.rect(Rect::new(safe.x,safe.y,safe.w,BAR), 0., palette.back);
                     bar_label(&mut bar,[safe.x+12.,safe.y+8.],"‹ Back",16.,600,palette.accent);
                     let label=cart.message.as_deref().unwrap_or(&cart.name);
                     bar_label(&mut bar,[safe.x+84.,safe.y+8.],label,15.,500,palette.accent);
-                    self.display.as_mut().unwrap().draw(&window,&bar,None,&[],Some(cart.worker.as_ref().map_or(&[],|w| w.picture.as_slice())))
+                    self.display.as_mut().unwrap().draw(&window,&bar,None,&[],Some((cart.worker.as_ref().map_or(&[],|w| w.picture.as_slice()), stage)))
                 } else { match self.seat_screen(screen, safe) {
                     Some(mut layout) => {
                         #[cfg(target_os = "ios")]
