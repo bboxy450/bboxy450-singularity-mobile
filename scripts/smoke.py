@@ -204,6 +204,12 @@ def paired_artifact_smoke(udid, fixture):
     builds = [red, green]
     current = 1
     observed = set()
+    # Opt-in: BBOXY_SERVITOR_KITS names a directory holding the generated agenda-1.wasm and
+    # agenda-2.wasm (the screen kit before and after a revision). Never committed fixtures.
+    kit = "01ARZ3NDEKTSV4RRFFQ69G5FAY"
+    kits = os.environ.get("BBOXY_SERVITOR_KITS")
+    agenda = [Path(kits, f"agenda-{n}.wasm").read_bytes() for n in (1, 2)] if kits else []
+    agenda_revision = [1]
     task_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX"
     task_title = "Lantern demo"
     document_read = threading.Event()
@@ -235,6 +241,16 @@ def paired_artifact_smoke(udid, fixture):
                         send({"error": "fixture serves artifacts"})
                         continue
                     req = msg["artifact"]
+                    if req["swarm"] == swarm and req["id"] == kit and agenda:
+                        revision = req.get("revision") or agenda_revision[0]
+                        data = agenda[revision - 1]
+                        unchanged = req.get("known") == revision and req.get("root") == "b"*64
+                        observed.add((kit, req.get("revision"), revision))
+                        send({"artifact": {"root":"b"*64, "id":kit, "revision":revision,
+                                           "digest":hashlib.sha256(data).hexdigest(), "len":0 if unchanged else len(data)}})
+                        if not unchanged:
+                            self.wfile.write(data)
+                        return
                     if req["swarm"] != swarm or req["id"] != artifact:
                         send({"artifact": {"error": "unknown artifact"}})
                         return
@@ -322,6 +338,9 @@ def paired_artifact_smoke(udid, fixture):
             output("baguette","tap","--udid",udid,"--label","Done")
             until("returned to task list",locate,seconds=12)
             print(f"iOS task-row tap opened Markdown with inline WASM and closed to Tasks: {path}")
+            if agenda:
+                generated_screen_smoke(udid, open_link, f"bboxy://artifact/{swarm}/{kit}",
+                                       lambda: (kit, None, 1) in observed, agenda_revision)
         finally:
             server.shutdown()
             thread.join()
@@ -353,6 +372,27 @@ def paste_door(udid):
 
     with paired_simulator(udid, token, Door):
         yield replies
+
+
+def generated_screen_smoke(udid, open_link, url, requested, revision):
+    """The generated screen kit, live from the paired fixture Mac: a finger on its button
+    counts once, and revision 2 (relabelled TAPPED to COUNT) keeps the count."""
+    def seen(text, label):
+        png = OUT / f"ios-kit-{label}.png"
+        def located():
+            output(*IOS, "io", udid, "screenshot", png)
+            found = subprocess.run([str(OUT/"locate-text"), str(png), text],
+                                   text=True, capture_output=True)
+            return found.stdout.split() if found.returncode == 0 else None
+        return located
+    open_link(url, "generated agenda revision 1 requested", requested)
+    # The pixel font's slashed zero does not read as text: find the button by its word.
+    x, y = until("agenda revision 1 shows its TAPPED button", seen("TAPPED", "agenda-1"), seconds=45)
+    output("baguette","tap","--udid",udid,"--x",x,"--y",y,"--width","10000","--height","10000")
+    until("one tap counted once", seen("TAPPED 1", "agenda-1-tapped"), seconds=20)
+    revision[0] = 2
+    until("agenda revision 2 kept the count", seen("COUNT 1", "agenda-2"), seconds=45)
+    print(f"iOS generated agenda counted one tap and kept COUNT 1 across revision 2: {OUT}/ios-kit-agenda-2.png")
 
 
 @contextmanager
@@ -431,7 +471,8 @@ def ios_paste(udid, replies):
 
 
 def ios(wasm=False, paste=False, history=False):
-    name = NAME + ("-wasm" if wasm else "-paste" if paste else "-history" if history else "")
+    name = os.environ.get("BBOXY_SMOKE_SIMULATOR") or (
+        NAME + ("-wasm" if wasm else "-paste" if paste else "-history" if history else ""))
     runtimes = json.loads(output(*IOS, "list", "-j", "runtimes"))["runtimes"]
     candidates = [
         r for r in runtimes
@@ -507,7 +548,7 @@ def ios(wasm=False, paste=False, history=False):
     finally:
         if not already_booted:
             run(*IOS, "shutdown", udid)
-        if (paste or history) and not matches:
+        if (paste or history or os.environ.get("BBOXY_SMOKE_SIMULATOR")) and not matches:
             run(*IOS, "delete", udid)
 
 
