@@ -4,10 +4,12 @@
 // Credit copied, adapted and translated reuse accurately; independent inspiration credit requested.
 // Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.md
 
-//! One worker runs a mobile artifact. The window consumes completed frames.
-use bboxy450_wasm::{Cart, Draw, Error, Input, Limits};
+//! One worker runs a mobile artifact. The window consumes completed frames. A new revision
+//! is swapped in on the same worker: it keeps the world when its layout matches, and the old
+//! revision keeps playing if the new one fails to load or to draw its first frame.
+use bboxy450_wasm::{Cart, Draw, Error, Input, Limits, Swap};
 use std::time::{Duration, Instant};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 
 pub(crate) const MAX_BYTES: usize = 16 << 20;
 
@@ -26,12 +28,30 @@ fn call_error(stage: &str, error: Error) -> String {
     }
 }
 
+enum Request {
+    Step(f32, Input),
+    Replace(u64, Vec<u8>),
+}
+
+enum Reply {
+    Frame(Result<Vec<Draw>, String>),
+    /// A revision now plays; `kept` says whether it took the old world.
+    Replaced { revision: u64, kept: bool, picture: Vec<Draw> },
+    /// A revision was refused; the old one plays on.
+    Refused { revision: u64, reason: String },
+}
+
 pub(crate) struct Cartridge {
-    step: SyncSender<(f32, Input)>,
-    frames: Receiver<Result<Vec<Draw>, String>>,
+    requests: Sender<Request>,
+    frames: Receiver<Reply>,
     busy: bool,
     pub(crate) picture: Vec<Draw>,
+    /// The worker has stopped: nothing more will play.
     pub(crate) error: Option<String>,
+    /// The revision playing after a replace, and whether it kept the world.
+    pub(crate) revision: Option<(u64, bool)>,
+    /// Why the last replace was refused, while the old revision plays on.
+    pub(crate) refused: Option<String>,
 }
 
 impl Cartridge {
@@ -39,8 +59,9 @@ impl Cartridge {
         if bytes.len() > MAX_BYTES {
             return Err(std::io::Error::other("WASM artifact exceeds 16 MiB"));
         }
-        let (step, requests) = sync_channel::<(f32, Input)>(1);
-        let (completed, frames) = sync_channel(1);
+        // Steps are bounded by `busy` (one in flight); a replace is never dropped.
+        let (send, requests) = channel::<Request>();
+        let (completed, frames): (SyncSender<Reply>, _) = sync_channel(1);
         std::thread::Builder::new()
             .name("artifact-frame".into())
             .spawn(move || {
@@ -54,13 +75,34 @@ impl Cartridge {
                     }) {
                     Ok(cart) => cart,
                     Err(reason) => {
-                        let _ = completed.send(Err(reason));
+                        let _ = completed.send(Reply::Frame(Err(reason)));
                         wake();
                         return;
                     }
                 };
                 let mut first = true;
-                for (dt, input) in requests {
+                let mut last = Input::default();
+                for request in requests {
+                    let (dt, input) = match request {
+                        Request::Step(dt, input) => (dt, input),
+                        Request::Replace(revision, bytes) => {
+                            let reply = match replace(&cart, &bytes, &last) {
+                                Ok((next, kept, picture)) => {
+                                    cart = next;
+                                    Reply::Replaced { revision, kept, picture }
+                                }
+                                Err(reason) => Reply::Refused { revision, reason },
+                            };
+                            if completed.send(reply).is_err() {
+                                break;
+                            }
+                            wake();
+                            continue;
+                        }
+                    };
+                    // A replace redraws with the last held input, never its tap: a tap
+                    // counts once, in the step that carried it.
+                    last = Input { tap: false, ..input.clone() };
                     let stage = if first { "First frame" } else { "Frame" };
                     let frame_start = Instant::now();
                     if first && std::env::var_os("BBOXY_TRACE_CARTRIDGE").is_some() {
@@ -76,7 +118,7 @@ impl Cartridge {
                     }
                     first = false;
                     let failed = frame.is_err();
-                    if completed.send(frame).is_err() {
+                    if completed.send(Reply::Frame(frame)).is_err() {
                         break;
                     }
                     wake();
@@ -86,36 +128,73 @@ impl Cartridge {
                 }
             })?;
         Ok(Self {
-            step,
+            requests: send,
             frames,
             busy: false,
             picture: Vec::new(),
             error: None,
+            revision: None,
+            refused: None,
         })
     }
 
     pub(crate) fn receive(&mut self) -> bool {
-        if let Ok(frame) = self.frames.try_recv() {
-            self.busy = false;
-            match frame {
-                Ok(draws) => self.picture = draws,
-                Err(reason) => self.error = Some(reason),
+        let Ok(reply) = self.frames.try_recv() else {
+            return false;
+        };
+        match reply {
+            Reply::Frame(Ok(draws)) => {
+                self.busy = false;
+                self.picture = draws;
             }
-            return true;
+            Reply::Frame(Err(reason)) => {
+                self.busy = false;
+                self.error = Some(reason);
+            }
+            Reply::Replaced { revision, kept, picture } => {
+                self.revision = Some((revision, kept));
+                self.refused = None;
+                self.picture = picture;
+            }
+            Reply::Refused { revision, reason } => {
+                self.refused = Some(format!("Revision {revision}: {reason}"));
+            }
         }
-        false
+        true
     }
 
     pub(crate) fn step(&mut self, dt: f32, input: &Input) -> bool {
         if self.busy || self.error.is_some() {
             return false;
         }
-        if self.step.try_send((dt, input.clone())).is_err() {
+        if self.requests.send(Request::Step(dt, input.clone())).is_err() {
             return false;
         }
         self.busy = true;
         true
     }
+
+    /// Play `bytes` as `revision` on this worker. The answer arrives through `receive`.
+    pub(crate) fn replace(&mut self, revision: u64, bytes: Vec<u8>) -> bool {
+        if bytes.len() > MAX_BYTES {
+            self.refused = Some(format!("Revision {revision}: WASM artifact exceeds 16 MiB"));
+            return false;
+        }
+        self.error.is_none() && self.requests.send(Request::Replace(revision, bytes)).is_ok()
+    }
+}
+
+/// The next revision with the old world carried over when its layout matches, drawn once
+/// with the last input. Nothing changes for the running revision if either step fails.
+fn replace(cart: &Cart, bytes: &[u8], input: &Input) -> Result<(Cart, bool, Vec<Draw>), String> {
+    let (mut next, swap) = cart
+        .replacement(bytes)
+        .map_err(|error| call_error("Loading revision", error))?;
+    let picture = next
+        .frame(0., input)
+        .map_err(|error| call_error("First frame", error))?
+        .to_vec();
+    Ok((next, swap == Swap::Kept, picture))
 }
 
 #[cfg(test)]
@@ -135,5 +214,179 @@ mod tests {
         }
         assert_eq!(view.error, None);
         assert!(view.picture.contains(&Draw::Sky { rgb: 0xff0000 }));
+    }
+
+    /// A cartridge whose world is `taps, frames` at 64 (`size` bytes of state). Each frame
+    /// adds the input's tap to `taps` and draws `sky(version << 20 | frames << 8 | taps)`
+    /// and `sky(x)`, so the picture shows the world, the code and the touch it saw.
+    fn counter(version: u32, size: u32, frame_tail: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(module
+              (import "bboxy" "input" (func $input (param i32)))
+              (import "bboxy" "sky" (func $sky (param i32)))
+              (memory (export "memory") 1)
+              (func (export "state") (result i32) i32.const 64)
+              (func (export "state_size") (result i32) i32.const {size})
+              (func (export "frame") (param f32)
+                (call $input (i32.const 0))
+                (i32.store (i32.const 64) (i32.add (i32.load (i32.const 64)) (i32.load (i32.const 28))))
+                (i32.store (i32.const 68) (i32.add (i32.load (i32.const 68)) (i32.const 1)))
+                {frame_tail}
+                (call $sky (i32.or (i32.const {shifted})
+                  (i32.or (i32.shl (i32.load (i32.const 68)) (i32.const 8)) (i32.load (i32.const 64)))))
+                (call $sky (i32.trunc_f32_s (f32.load (i32.const 16))))))"#,
+            shifted = version << 20,
+        ))
+        .unwrap()
+    }
+
+    /// `(version, frames, taps, x)` from the last picture.
+    fn seen(view: &Cartridge) -> (u32, u32, u32, u32) {
+        let skies: Vec<u32> = view
+            .picture
+            .iter()
+            .filter_map(|draw| if let Draw::Sky { rgb } = draw { Some(*rgb) } else { None })
+            .collect();
+        assert_eq!(skies.len(), 2, "{:?}", view.picture);
+        (skies[0] >> 20, (skies[0] >> 8) & 0xfff, skies[0] & 0xff, skies[1])
+    }
+
+    fn settle(view: &mut Cartridge) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while view.busy || view.receive() {
+            view.receive();
+            assert!(std::time::Instant::now() < end, "worker deadline");
+            std::thread::yield_now();
+        }
+    }
+
+    fn frame(view: &mut Cartridge, input: &Input) {
+        assert!(view.step(1. / 60., input));
+        settle(view);
+        assert_eq!(view.error, None);
+    }
+
+    /// Wait for the worker's answer to a replace.
+    fn answered(view: &mut Cartridge, revision: u64) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while view.revision.map(|(r, _)| r) != Some(revision)
+            && !view.refused.as_deref().is_some_and(|r| r.starts_with(&format!("Revision {revision}:")))
+        {
+            view.receive();
+            assert!(std::time::Instant::now() < end, "replace deadline");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_new_revision_keeps_the_world_and_a_bad_one_leaves_the_running_one_alone() {
+        let mut view = Cartridge::open(counter(1, 8, ""), || {}).unwrap();
+        // A tap at logical top-left coordinates, as the full-screen player sends it.
+        let tap = Input { w: 390., h: 844., x: 120., y: 300., down: true, tap: true, ..Input::default() };
+        let held = Input { tap: false, ..tap.clone() };
+        frame(&mut view, &tap);
+        frame(&mut view, &held);
+        assert_eq!(seen(&view), (1, 2, 1, 120));
+
+        // Revision 2 arrives while a step is in flight: it is queued, not dropped, and takes
+        // the world. Its first frame redraws with the held input and never replays the tap.
+        assert!(view.step(1. / 60., &tap));
+        assert!(view.replace(2, counter(2, 8, "")));
+        answered(&mut view, 2);
+        settle(&mut view);
+        assert_eq!(view.revision, Some((2, true)));
+        frame(&mut view, &held);
+        let (version, frames, taps, x) = seen(&view);
+        assert_eq!((version, taps, x), (2, 2, 120), "two taps, each counted once");
+        assert_eq!(frames, 5, "3 steps plus the new revision's first frame");
+
+        // A load failure and a trapping first frame are refused; the world does not move.
+        for (revision, bytes) in [(3, b"not wasm".to_vec()), (4, counter(9, 8, "unreachable"))] {
+            assert!(view.replace(revision, bytes));
+            answered(&mut view, revision);
+            assert_eq!(view.revision, Some((2, true)));
+            assert!(view.refused.as_deref().unwrap().starts_with(&format!("Revision {revision}:")));
+            assert_eq!(view.error, None, "the running revision plays on");
+        }
+        frame(&mut view, &held);
+        assert_eq!(seen(&view), (2, 6, 2, 120), "refusals neither advanced nor reset the world");
+
+        // A later good revision recovers and clears the refusal.
+        assert!(view.replace(5, counter(3, 8, "")));
+        answered(&mut view, 5);
+        assert_eq!((view.revision, view.refused.as_deref()), (Some((5, true)), None));
+        frame(&mut view, &Input { x: 7., ..held.clone() });
+        assert_eq!(seen(&view), (3, 8, 2, 7));
+
+        // A revision with another world layout starts fresh.
+        assert!(view.replace(6, counter(4, 12, "")));
+        answered(&mut view, 6);
+        assert_eq!(view.revision, Some((6, false)));
+        frame(&mut view, &held);
+        assert_eq!(seen(&view), (4, 2, 0, 120));
+    }
+
+    /// The number a generated kit shows on screen (`SCORE n`, `POINTS n`, `TAPPED n`, `COUNT n`).
+    fn shown(view: &Cartridge) -> u32 {
+        view.picture
+            .iter()
+            .find_map(|draw| match draw {
+                Draw::Text { text, .. } => text.rsplit(' ').next()?.parse().ok(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no number on screen: {:?}", view.picture))
+    }
+
+    /// The generated game (orbit) and screen (agenda) kits on the phone's worker: touch at
+    /// logical top-left coordinates plays them, and revision 2 (same world, changed colours)
+    /// keeps their worlds. Set BBOXY_SERVITOR_KITS to a directory with orbit-1.wasm,
+    /// orbit-2.wasm, agenda-1.wasm and agenda-2.wasm; without it the test says so and stops.
+    #[test]
+    fn generated_game_and_screen_play_by_touch_and_keep_their_worlds_on_a_new_revision() {
+        let Some(dir) = std::env::var_os("BBOXY_SERVITOR_KITS").map(std::path::PathBuf::from) else {
+            eprintln!("SKIPPED: BBOXY_SERVITOR_KITS is not set; no generated kits were played");
+            return;
+        };
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+
+        // Game: hold a finger below and right of the middle; it steers to the first coin.
+        let mut game = Cartridge::open(read("orbit-1.wasm"), || {}).unwrap();
+        let (w, h) = (390., 844.);
+        let hold = Input { w, h, x: w / 2. + 0.3 * w, y: h / 2. + 0.3 * w, down: true, ..Input::default() };
+        let first = Input { tap: true, ..hold.clone() };
+        frame(&mut game, &first);
+        assert_eq!(shown(&game), 0);
+        for _ in 0..27 {
+            frame(&mut game, &hold);
+        }
+        assert_eq!(shown(&game), 1, "touch steered the game to its first coin");
+        let still = Input { w, h, ..Input::default() };
+        frame(&mut game, &still);
+        let before = game.picture.clone();
+        assert!(game.replace(2, read("orbit-2.wasm")));
+        answered(&mut game, 2);
+        assert_eq!(game.revision, Some((2, true)));
+        frame(&mut game, &still);
+        assert_eq!(shown(&game), 1, "revision 2 kept the score");
+        assert_ne!(game.picture, before, "revision 2's code is the one drawing");
+        let boxes = |picture: &[Draw]| -> Vec<[f32; 3]> {
+            picture.iter().filter_map(|d| if let Draw::Box { pos, .. } = d { Some(*pos) } else { None }).collect()
+        };
+        assert_eq!(boxes(&game.picture), boxes(&before), "same world: floor, coin and player where they were");
+
+        // Screen: tap a row, then the button; the count survives revision 2.
+        let mut screen = Cartridge::open(read("agenda-1.wasm"), || {}).unwrap();
+        let mut tap = Input { w: 390., h: 700., x: 80., y: 155., down: true, tap: true, ..Input::default() };
+        frame(&mut screen, &tap);
+        assert_eq!(shown(&screen), 0);
+        tap.y = 650.;
+        frame(&mut screen, &tap);
+        assert_eq!(shown(&screen), 1, "a tap at logical top-left coordinates pressed the button");
+        let idle = Input { tap: false, down: false, ..tap.clone() };
+        assert!(screen.replace(2, read("agenda-2.wasm")));
+        answered(&mut screen, 2);
+        assert_eq!(screen.revision, Some((2, true)));
+        frame(&mut screen, &idle);
+        assert_eq!(shown(&screen), 1, "revision 2 kept the count");
     }
 }

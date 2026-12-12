@@ -44,4 +44,5 @@ log = "0.4"
 [dev-dependencies]
 bboxy450-harness.workspace = true
 tempfile = "3"
+wat = "1"
 bbt-yarn = { package = "bboxy450-yarn", path = "../../vendor/bboxy450-term/crates/bbt-yarn", default-features = false, features = ["macros", "model"] }

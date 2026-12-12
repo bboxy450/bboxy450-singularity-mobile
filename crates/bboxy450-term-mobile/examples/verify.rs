@@ -399,6 +399,94 @@ macro_rules! fullscreen_player {
 fullscreen_player!(FullscreenPlayer, false);
 fullscreen_player!(BrokenFullscreenPlayer, true);
 
+// One worker owns the running cartridge. Steps (one in flight), taps and arriving revisions
+// interleave; a revision applies in arrival order on the worker. A good revision of the same
+// layout keeps the world; a bad one (load or first frame fails) leaves the running one as it was.
+macro_rules! player_revision {
+    ($name:ident, $restart:expr, $drop_busy:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    busy: bool = false;
+                    tap: bool = false;
+                    queued: bool = false;
+                    good: bool = false;
+                    progressed: bool = false;
+                    lost: bool = false;
+                    dropped: bool = false;
+                }
+                events { Tap; Step; Done; Good; Bad; Apply; }
+                on Tap {
+                    case touch when true => {
+                        set tap = true;
+                        preserve busy, queued, good, progressed, lost, dropped;
+                    }
+                }
+                on Step {
+                    case run when !busy => {
+                        set busy = true;
+                        set tap = false;
+                        set progressed = true;
+                        preserve queued, good, lost, dropped;
+                    }
+                    case wait when busy => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                    }
+                }
+                on Done {
+                    case finish when busy => {
+                        set busy = false;
+                        preserve tap, queued, good, progressed, lost, dropped;
+                    }
+                    case idle when !busy => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                    }
+                }
+                on Good {
+                    case arrive when true => {
+                        set queued = queued || !(busy && $drop_busy);
+                        set good = true;
+                        set dropped = dropped || (busy && $drop_busy);
+                        preserve busy, tap, progressed, lost;
+                    }
+                }
+                on Bad {
+                    case arrive when !queued => {
+                        set queued = !(busy && $drop_busy);
+                        set good = false;
+                        preserve busy, tap, progressed, lost, dropped;
+                    }
+                    case behind when queued => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                    }
+                }
+                on Apply {
+                    case swap when queued && good => {
+                        set queued = false;
+                        set lost = lost || (progressed && $restart);
+                        set progressed = progressed && !$restart;
+                        preserve busy, tap, good, dropped;
+                    }
+                    case refuse when queued && !good => {
+                        set queued = false;
+                        preserve busy, tap, good, progressed, lost, dropped;
+                    }
+                    case nothing when !queued => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                    }
+                }
+                #[invariant(id = "PLAYER-REVISION")]
+                fn revisions_keep_the_world_and_are_never_dropped() { !lost && !dropped }
+            }
+        }
+    }
+}
+player_revision!(PlayerRevision, false, false);
+// The old player: every revision opened a fresh worker, so a compatible one lost the world.
+player_revision!(BrokenPlayerRevisionRestart, true, false);
+// A bounded request slot: a revision arriving during a step is dropped.
+player_revision!(BrokenPlayerRevisionDrop, false, true);
+
 // UIKit serializes taps, accessibility changes and the hide deadline.
 macro_rules! player_controls {
     ($name:ident, $stale_hit:expr) => {
@@ -477,6 +565,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(BrokenRecentChat::model(), "safety", root, &mut manifest)?;
     export(FullscreenPlayer::model(), "pass", root, &mut manifest)?;
     export(BrokenFullscreenPlayer::model(), "safety", root, &mut manifest)?;
+    export(PlayerRevision::model(), "pass", root, &mut manifest)?;
+    export(BrokenPlayerRevisionRestart::model(), "safety", root, &mut manifest)?;
+    export(BrokenPlayerRevisionDrop::model(), "safety", root, &mut manifest)?;
     export(PlayerControls::model(), "pass", root, &mut manifest)?;
     export(BrokenPlayerControls::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;

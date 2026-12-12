@@ -564,7 +564,6 @@ impl Parked {
 struct OpenCartridge {
     name: String,
     worker: Option<crate::cartridge::Cartridge>,
-    candidate: Option<(u64, crate::cartridge::Cartridge)>,
     watch: Option<crate::relay::ArtifactWatch>,
     revision: Option<u64>,
     message: Option<String>,
@@ -580,7 +579,6 @@ impl OpenCartridge {
         Self {
             name,
             worker: None,
-            candidate: None,
             watch: None,
             revision: None,
             message: None,
@@ -609,14 +607,20 @@ impl OpenCartridge {
         }
     }
 
+    /// A new revision plays on the running worker, keeping the world when its layout
+    /// matches; the first revision opens the worker.
     fn replace(&mut self, revision: u64, bytes: Vec<u8>) {
-        self.candidate = None;
+        if let Some(worker) = self.worker.as_mut().filter(|worker| worker.error.is_none()) {
+            worker.replace(revision, bytes);
+            return;
+        }
         match crate::cartridge::Cartridge::open(bytes, wake) {
             Ok(worker) => {
-                self.candidate = Some((revision, worker));
+                self.worker = Some(worker);
+                self.revision = Some(revision);
                 self.message = None;
             }
-            Err(error) => self.message = Some(error.to_string()),
+            Err(error) => self.message = Some(format!("Revision {revision}: {error}")),
         }
     }
 
@@ -634,27 +638,12 @@ impl OpenCartridge {
         self.input.w = screen.w;
         self.input.h = screen.h;
         self.input.t = (now - self.opened).as_secs_f64();
-        if let Some((revision, mut candidate)) = self.candidate.take() {
-            if candidate.receive() {
-                if let Some(error) = candidate.error.take() {
-                    self.message = Some(format!("Revision {revision}: {error}"));
-                } else {
-                    self.worker = Some(candidate);
-                    self.revision = Some(revision);
-                    self.message = None;
-                }
-            } else {
-                let mut initial = self.input.clone();
-                initial.tap = false;
-                candidate.step(0., &initial);
-                self.candidate = Some((revision, candidate));
-            }
-        }
         if let Some(active) = self.worker.as_mut() {
-            active.receive();
-            if let Some(reason) = &active.error {
-                self.message = Some(reason.clone());
+            while active.receive() {}
+            if let Some((revision, _)) = active.revision {
+                self.revision = Some(revision);
             }
+            self.message = active.error.clone().or_else(|| active.refused.clone());
             if active.step((now - self.previous).as_secs_f32().min(0.1), &self.input) {
                 self.previous = now;
                 self.input.tap = false;
