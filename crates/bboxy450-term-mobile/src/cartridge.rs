@@ -9,7 +9,7 @@
 //! revision keeps playing if the new one fails to load or to draw its first frame.
 use bboxy450_wasm::{Cart, Draw, Error, Input, Limits, Swap};
 use std::time::{Duration, Instant};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 pub(crate) const MAX_BYTES: usize = 16 << 20;
 
@@ -42,9 +42,11 @@ enum Reply {
 }
 
 pub(crate) struct Cartridge {
-    requests: Sender<Request>,
+    requests: SyncSender<Request>,
     frames: Receiver<Reply>,
     busy: bool,
+    /// A replace is in flight; the next waits (in the caller's watch) until it answers.
+    replacing: bool,
     pub(crate) picture: Vec<Draw>,
     /// The worker has stopped: nothing more will play.
     pub(crate) error: Option<String>,
@@ -59,8 +61,8 @@ impl Cartridge {
         if bytes.len() > MAX_BYTES {
             return Err(std::io::Error::other("WASM artifact exceeds 16 MiB"));
         }
-        // Steps are bounded by `busy` (one in flight); a replace is never dropped.
-        let (send, requests) = channel::<Request>();
+        // At most one step (`busy`) and one replace (`replacing`) are in flight: two slots.
+        let (send, requests) = sync_channel::<Request>(2);
         let (completed, frames): (SyncSender<Reply>, _) = sync_channel(1);
         std::thread::Builder::new()
             .name("artifact-frame".into())
@@ -131,6 +133,7 @@ impl Cartridge {
             requests: send,
             frames,
             busy: false,
+            replacing: false,
             picture: Vec::new(),
             error: None,
             revision: None,
@@ -152,11 +155,13 @@ impl Cartridge {
                 self.error = Some(reason);
             }
             Reply::Replaced { revision, kept, picture } => {
+                self.replacing = false;
                 self.revision = Some((revision, kept));
                 self.refused = None;
                 self.picture = picture;
             }
             Reply::Refused { revision, reason } => {
+                self.replacing = false;
                 self.refused = Some(format!("Revision {revision}: {reason}"));
             }
         }
@@ -167,20 +172,33 @@ impl Cartridge {
         if self.busy || self.error.is_some() {
             return false;
         }
-        if self.requests.send(Request::Step(dt, input.clone())).is_err() {
+        if self.requests.try_send(Request::Step(dt, input.clone())).is_err() {
             return false;
         }
         self.busy = true;
         true
     }
 
-    /// Play `bytes` as `revision` on this worker. The answer arrives through `receive`.
+    /// Whether this worker can take a revision now: it is running and has none in flight.
+    pub(crate) fn ready_for_revision(&self) -> bool {
+        self.error.is_none() && !self.replacing
+    }
+
+    /// Play `bytes` as `revision` on this worker; the answer arrives through `receive`.
+    /// Refused (false) while another replace is in flight: the caller keeps the revision.
     pub(crate) fn replace(&mut self, revision: u64, bytes: Vec<u8>) -> bool {
-        if bytes.len() > MAX_BYTES {
-            self.refused = Some(format!("Revision {revision}: WASM artifact exceeds 16 MiB"));
+        if !self.ready_for_revision() {
             return false;
         }
-        self.error.is_none() && self.requests.send(Request::Replace(revision, bytes)).is_ok()
+        if bytes.len() > MAX_BYTES {
+            self.refused = Some(format!("Revision {revision}: WASM artifact exceeds 16 MiB"));
+            return true;
+        }
+        if self.requests.try_send(Request::Replace(revision, bytes)).is_err() {
+            return false;
+        }
+        self.replacing = true;
+        true
     }
 }
 
@@ -326,6 +344,34 @@ mod tests {
         assert_eq!(seen(&view), (4, 2, 0, 120));
     }
 
+    #[test]
+    fn one_revision_at_a_time_while_steps_and_taps_go_on() {
+        let mut view = Cartridge::open(counter(1, 8, ""), || {}).unwrap();
+        let tap = Input { x: 5., tap: true, down: true, ..Input::default() };
+        let held = Input { tap: false, ..tap.clone() };
+        frame(&mut view, &held);
+
+        // A burst while a step is in flight: the first revision (bad) is taken; the next waits
+        // with its sender until the first answers.
+        assert!(view.step(1. / 60., &tap));
+        assert!(view.replace(2, counter(9, 8, "unreachable")));
+        assert!(!view.ready_for_revision());
+        assert!(!view.replace(3, counter(3, 8, "")), "a second replace waits");
+        answered(&mut view, 2);
+        settle(&mut view);
+        assert!(view.refused.is_some() && view.ready_for_revision());
+        // Steps and taps went on: the tap that rode the in-flight step counted once.
+        frame(&mut view, &held);
+        assert_eq!(seen(&view), (1, 3, 1, 5));
+
+        // The waiting good revision now goes through and keeps the world.
+        assert!(view.replace(3, counter(3, 8, "")));
+        answered(&mut view, 3);
+        assert_eq!((view.revision, view.refused.as_deref()), (Some((3, true)), None));
+        frame(&mut view, &held);
+        assert_eq!(seen(&view), (3, 5, 1, 5));
+    }
+
     /// The number a generated kit shows on screen (`SCORE n`, `POINTS n`, `TAPPED n`, `COUNT n`).
     fn shown(view: &Cartridge) -> u32 {
         view.picture
@@ -342,11 +388,11 @@ mod tests {
     /// keeps their worlds. Set BBOXY_SERVITOR_KITS to a directory with orbit-1.wasm,
     /// orbit-2.wasm, agenda-1.wasm and agenda-2.wasm; without it the test says so and stops.
     #[test]
+    #[ignore = "needs generated kits: BBOXY_SERVITOR_KITS=DIR cargo nextest run --run-ignored only -E 'test(generated_)'"]
     fn generated_game_and_screen_play_by_touch_and_keep_their_worlds_on_a_new_revision() {
-        let Some(dir) = std::env::var_os("BBOXY_SERVITOR_KITS").map(std::path::PathBuf::from) else {
-            eprintln!("SKIPPED: BBOXY_SERVITOR_KITS is not set; no generated kits were played");
-            return;
-        };
+        let dir = std::env::var_os("BBOXY_SERVITOR_KITS")
+            .map(std::path::PathBuf::from)
+            .expect("BBOXY_SERVITOR_KITS must name the generated kit directory");
         let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
 
         // Game: hold a finger below and right of the middle; it steers to the first coin.
@@ -383,10 +429,16 @@ mod tests {
         frame(&mut screen, &tap);
         assert_eq!(shown(&screen), 1, "a tap at logical top-left coordinates pressed the button");
         let idle = Input { tap: false, down: false, ..tap.clone() };
+        frame(&mut screen, &idle);
+        let texts = |view: &Cartridge| -> Vec<String> {
+            view.picture.iter().filter_map(|d| if let Draw::Text { text, .. } = d { Some(text.clone()) } else { None }).collect()
+        };
+        let labels = texts(&screen);
         assert!(screen.replace(2, read("agenda-2.wasm")));
         answered(&mut screen, 2);
         assert_eq!(screen.revision, Some((2, true)));
         frame(&mut screen, &idle);
         assert_eq!(shown(&screen), 1, "revision 2 kept the count");
+        assert_ne!(texts(&screen), labels, "revision 2's labels are on screen: {labels:?}");
     }
 }

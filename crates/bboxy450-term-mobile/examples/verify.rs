@@ -484,7 +484,7 @@ macro_rules! player_revision {
 player_revision!(PlayerRevision, false, false);
 // The old player: every revision opened a fresh worker, so a compatible one lost the world.
 player_revision!(BrokenPlayerRevisionRestart, true, false);
-// A bounded request slot: a revision arriving during a step is dropped.
+// A revision arriving during a step is discarded instead of waiting for the worker.
 player_revision!(BrokenPlayerRevisionDrop, false, true);
 
 // UIKit serializes taps, accessibility changes and the hide deadline.

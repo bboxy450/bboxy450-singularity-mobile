@@ -567,6 +567,8 @@ struct OpenCartridge {
     watch: Option<crate::relay::ArtifactWatch>,
     revision: Option<u64>,
     message: Option<String>,
+    /// The watch's last error or a revision that could not open, shown until a revision plays.
+    failure: Option<String>,
     input: bboxy450_wasm::Input,
     opened: Instant,
     previous: Instant,
@@ -582,6 +584,7 @@ impl OpenCartridge {
             watch: None,
             revision: None,
             message: None,
+            failure: None,
             input: Default::default(),
             opened: now,
             previous: now,
@@ -608,7 +611,7 @@ impl OpenCartridge {
     }
 
     /// A new revision plays on the running worker, keeping the world when its layout
-    /// matches; the first revision opens the worker.
+    /// matches; the first revision, or one after the worker stopped, opens a new worker.
     fn replace(&mut self, revision: u64, bytes: Vec<u8>) {
         if let Some(worker) = self.worker.as_mut().filter(|worker| worker.error.is_none()) {
             worker.replace(revision, bytes);
@@ -618,32 +621,42 @@ impl OpenCartridge {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.revision = Some(revision);
-                self.message = None;
+                self.failure = None;
             }
-            Err(error) => self.message = Some(format!("Revision {revision}: {error}")),
+            Err(error) => self.failure = Some(format!("Revision {revision}: {error}")),
         }
     }
 
     fn advance(&mut self, screen: Rect) {
+        // Completions first, so a finished replace frees the worker for the next revision.
+        if let Some(active) = self.worker.as_mut() {
+            while active.receive() {}
+            if let Some((revision, _)) = active.revision
+                && self.revision != Some(revision)
+            {
+                self.revision = Some(revision);
+                self.failure = None;
+            }
+        }
+        // One revision in flight: the rest wait in the watch's one-slot channel.
+        let ready = self.worker.as_ref().is_none_or(|w| w.error.is_some() || w.ready_for_revision());
         let update = self
             .watch
             .as_ref()
+            .filter(|_| ready)
             .and_then(|watch| watch.rx.try_recv().ok());
         match update {
             Some(Ok((revision, bytes))) => self.replace(revision, bytes),
-            Some(Err(error)) => self.message = Some(error),
+            Some(Err(error)) => self.failure = Some(error),
             None => {}
         }
         let now = Instant::now();
         self.input.w = screen.w;
         self.input.h = screen.h;
         self.input.t = (now - self.opened).as_secs_f64();
+        self.message = self.failure.clone();
         if let Some(active) = self.worker.as_mut() {
-            while active.receive() {}
-            if let Some((revision, _)) = active.revision {
-                self.revision = Some(revision);
-            }
-            self.message = active.error.clone().or_else(|| active.refused.clone());
+            self.message = active.error.clone().or_else(|| active.refused.clone()).or(self.message.take());
             if active.step((now - self.previous).as_secs_f32().min(0.1), &self.input) {
                 self.previous = now;
                 self.input.tap = false;
