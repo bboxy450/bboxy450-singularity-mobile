@@ -985,6 +985,11 @@ impl App {
                 && self.gesture.is_none()
                 && self.inline.press(touch.id, point)
             {
+                // The hold takes the finger: stop any fling still carrying the document.
+                self.momentum = None;
+                if let Some(seat) = &self.seat {
+                    seat.send(seat::Input::StopScroll);
+                }
                 window.request_redraw();
                 return;
             }
@@ -1347,9 +1352,9 @@ impl App {
                 match self.pair.clone() {
                     Some(pair) => match crate::relay::ArtifactWatch::start(pair,address,wake) {
                         Ok(watch) => cart.watch=Some(watch),
-                        Err(reason) => cart.message=Some(reason.to_string()),
+                        Err(reason) => cart.failure=Some(reason.to_string()),
                     },
-                    None => cart.message=Some("Pair with the Mac that owns this artifact".into()),
+                    None => cart.failure=Some("Pair with the Mac that owns this artifact".into()),
                 }
                 self.cartridge=Some(cart);
                 if let Some(window)=&self.window {window.request_redraw();}

@@ -47,6 +47,9 @@ pub(crate) struct Cartridge {
     busy: bool,
     /// A replace is in flight; the next waits (in the caller's watch) until it answers.
     replacing: bool,
+    /// A frame has played. Until then a revision waits in the caller's watch: if the first
+    /// load fails, the worker exits and the next revision opens a new one instead of being lost.
+    played: bool,
     pub(crate) picture: Vec<Draw>,
     /// The worker has stopped: nothing more will play.
     pub(crate) error: Option<String>,
@@ -134,6 +137,7 @@ impl Cartridge {
             frames,
             busy: false,
             replacing: false,
+            played: false,
             picture: Vec::new(),
             error: None,
             revision: None,
@@ -148,6 +152,7 @@ impl Cartridge {
         match reply {
             Reply::Frame(Ok(draws)) => {
                 self.busy = false;
+                self.played = true;
                 self.picture = draws;
             }
             Reply::Frame(Err(reason)) => {
@@ -179,9 +184,10 @@ impl Cartridge {
         true
     }
 
-    /// Whether this worker can take a revision now: it is running and has none in flight.
+    /// Whether this worker can take a revision now: it has played a frame, is running and
+    /// has none in flight.
     pub(crate) fn ready_for_revision(&self) -> bool {
-        self.error.is_none() && !self.replacing
+        self.played && self.error.is_none() && !self.replacing
     }
 
     /// Play `bytes` as `revision` on this worker; the answer arrives through `receive`.
@@ -431,6 +437,31 @@ mod tests {
         assert_eq!((view.revision, view.refused.as_deref()), (Some((3, true)), None));
         frame(&mut view, &held);
         assert_eq!(seen(&view), (3, 5, 1, 5));
+    }
+
+    #[test]
+    fn a_revision_waits_for_the_first_answer_and_never_rides_a_dying_worker() {
+        // A broken first load: until its answer, the worker takes no revision, so a good one
+        // stays with the caller and opens a fresh worker once the failure is seen.
+        let mut broken = Cartridge::open(b"not wasm".to_vec(), || {}).unwrap();
+        assert!(!broken.ready_for_revision());
+        assert!(!broken.replace(2, counter(2, 8, "")), "no revision before the first answer");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while broken.error.is_none() {
+            broken.receive();
+            assert!(std::time::Instant::now() < end, "load deadline");
+            std::thread::yield_now();
+        }
+        assert!(!broken.ready_for_revision());
+        let mut next = Cartridge::open(counter(2, 8, ""), || {}).unwrap();
+        frame(&mut next, &Input::default());
+        assert_eq!(seen(&next).0, 2);
+
+        // A good first load becomes ready only after its first frame plays.
+        let mut good = Cartridge::open(counter(1, 8, ""), || {}).unwrap();
+        assert!(!good.ready_for_revision());
+        frame(&mut good, &Input::default());
+        assert!(good.ready_for_revision());
     }
 
     /// The number a generated kit shows on screen (`SCORE n`, `POINTS n`, `TAPPED n`, `COUNT n`).

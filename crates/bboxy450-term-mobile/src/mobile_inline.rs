@@ -347,7 +347,7 @@ impl Cartridges {
                     let mut cart = OpenCartridge::new(link.id.clone());
                     match ArtifactWatch::start(pair.clone(), link.clone(), wake) {
                         Ok(watch) => cart.watch = Some(watch),
-                        Err(error) => cart.message = Some(error.to_string()),
+                        Err(error) => cart.failure = Some(error.to_string()),
                     }
                     static NEXT_PLAYER: AtomicU64 = AtomicU64::new(1);
                     Entry {
