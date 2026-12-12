@@ -8,6 +8,7 @@
 //! Texture composition adapted from bboxy450-term, crates/bboxy450-term/src/gpu.rs.
 //! https://github.com/bboxy450/bboxy450-term/blob/main/ATTRIBUTION.md
 use super::{OpenCartridge, bar_label, wake};
+use crate::cartridge::{Contact, contact};
 use crate::{
     link::Pair,
     relay::{ArtifactLink, ArtifactWatch},
@@ -104,6 +105,8 @@ pub(super) struct Cartridges {
     visible: Vec<Site>,
     expanded: Option<ArtifactLink>,
     focus: Option<ArtifactLink>,
+    /// The cartridge holding a finger, and that touch's id.
+    held: Option<(ArtifactLink, u64)>,
     controls: Vec<PlayerSite>,
     reveal: u64,
 }
@@ -163,6 +166,52 @@ impl Cartridges {
             .map(|entry| &mut entry.cart)
     }
 
+    /// A finger landing on the expanded or focused cartridge: it takes the touch (true) as a
+    /// press. Elsewhere the document keeps it, to scroll or to focus by tap.
+    pub(super) fn press(&mut self, id: u64, at: [f32; 2]) -> bool {
+        if self.held.is_some() {
+            return false;
+        }
+        let Some(site) = self.visible.iter().rev().find(|site| hit(site.visible, at)).cloned() else {
+            return false;
+        };
+        let owned = self.expanded.as_ref() == Some(&site.link) || self.focus.as_ref() == Some(&site.link);
+        let Some(entry) = self.entries.get_mut(&site.link).filter(|_| owned) else {
+            return false;
+        };
+        self.reveal = entry.player;
+        contact(&mut entry.cart.input, Contact::Press, local(&site, at));
+        self.held = Some((site.link, id));
+        true
+    }
+
+    pub(super) fn holds(&self, id: u64) -> bool {
+        self.held.as_ref().is_some_and(|(_, held)| *held == id)
+    }
+
+    /// The held finger moves, lifts or is cancelled. A cartridge scrolled out of view cancels.
+    pub(super) fn follow(&mut self, phase: Contact, at: [f32; 2]) {
+        let Some((link, _)) = self.held.clone() else { return };
+        let site = self.visible.iter().find(|site| site.link == link).cloned();
+        let phase = if site.is_none() { Contact::Cancel } else { phase };
+        if let Some(entry) = self.entries.get_mut(&link) {
+            let at = site.as_ref().map_or([0., 0.], |site| local(site, at));
+            contact(&mut entry.cart.input, phase, at);
+        }
+        if matches!(phase, Contact::Release | Contact::Cancel) {
+            self.held = None;
+        }
+    }
+
+    /// Focus left the held cartridge: lift its finger and withdraw an undelivered tap.
+    fn cancel_held(&mut self) {
+        if let Some((link, _)) = self.held.take()
+            && let Some(entry) = self.entries.get_mut(&link)
+        {
+            contact(&mut entry.cart.input, Contact::Cancel, [0., 0.]);
+        }
+    }
+
     pub(super) fn tap(&mut self, at: [f32; 2]) -> bool {
         let site = self
             .visible
@@ -182,6 +231,7 @@ impl Cartridges {
             if let Some(cart) = self.input() {
                 cart.input.keys.clear();
             }
+            self.cancel_held();
             self.focus = None;
             return false;
         };
@@ -189,13 +239,14 @@ impl Cartridges {
             && let Some(cart) = self.input()
         {
             cart.input.keys.clear();
+            self.cancel_held();
         }
         self.focus = Some(site.link.clone());
         let entry = self.entries.get_mut(&site.link).expect("visible cartridge");
         self.reveal = entry.player;
         let cart = &mut entry.cart;
-        cart.input.x = (at[0] - site.picture.x) * SIZE[0] / site.picture.w;
-        cart.input.y = (at[1] - site.picture.y) * SIZE[1] / site.picture.h;
+        let at = local(&site, at);
+        [cart.input.x, cart.input.y] = at;
         cart.input.tap = true;
         true
     }
@@ -214,6 +265,8 @@ impl Cartridges {
         let link = site.link.clone();
         self.expanded = (!was_expanded).then(|| link.clone());
         self.focus = Some(link);
+        // The picture moves and resizes: a held finger no longer points where it did.
+        self.cancel_held();
         self.visible.clear();
     }
 
@@ -342,6 +395,9 @@ impl Cartridges {
             list.primitives.extend(placeholders.primitives);
         }
         super::shell::players(&self.controls, reveal);
+        if self.held.as_ref().is_some_and(|(link, _)| !painted.contains(link)) {
+            self.cancel_held();
+        }
         self.entries.retain(|link, _| painted.contains(link));
         if self
             .focus
@@ -357,6 +413,14 @@ impl Drop for Cartridges {
     fn drop(&mut self) {
         super::shell::players(&[], 0);
     }
+}
+
+/// A point on screen in the cartridge's own logical coordinates.
+fn local(site: &Site, at: [f32; 2]) -> [f32; 2] {
+    [
+        (at[0] - site.picture.x) * SIZE[0] / site.picture.w,
+        (at[1] - site.picture.y) * SIZE[1] / site.picture.h,
+    ]
 }
 
 fn intersection(a: Rect, b: Rect) -> Rect {

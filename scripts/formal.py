@@ -30,6 +30,7 @@ expected = {"InboxLifecycle": "pass", "BrokenSurfaceRetention": "safety",
              "FullscreenPlayer": "pass", "BrokenFullscreenPlayer": "safety",
              "PlayerRevision": "pass", "BrokenPlayerRevisionRestart": "safety",
              "BrokenPlayerRevisionDrop": "safety",
+             "InlineHold": "pass", "BrokenInlineHold": "safety",
              "PlayerControls": "pass", "BrokenPlayerControls": "safety"}
 
 

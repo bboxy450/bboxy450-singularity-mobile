@@ -487,6 +487,55 @@ player_revision!(BrokenPlayerRevisionRestart, true, false);
 // A revision arriving during a step is discarded instead of waiting for the worker.
 player_revision!(BrokenPlayerRevisionDrop, false, true);
 
+// The inline player on the main thread: a tap focuses a cartridge; a finger landing on the
+// focused one is held by it until it lifts or is cancelled. Focus leaving (a tap elsewhere,
+// scrolling it away, expanding or restoring) must lift the finger.
+macro_rules! inline_hold {
+    ($name:ident, $keep:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    focused: bool = false;
+                    down: bool = false;
+                }
+                events { Focus; Press; Lift; Blur; }
+                on Focus {
+                    case focus when true => {
+                        set focused = true;
+                        preserve down;
+                    }
+                }
+                on Press {
+                    case hold when focused && !down => {
+                        set down = true;
+                        preserve focused;
+                    }
+                    case scroll when !(focused && !down) => {
+                        preserve focused, down;
+                    }
+                }
+                on Lift {
+                    case lift when true => {
+                        set down = false;
+                        preserve focused;
+                    }
+                }
+                on Blur {
+                    case blur when true => {
+                        set focused = false;
+                        set down = down && $keep;
+                    }
+                }
+                #[invariant(id = "INLINE-HOLD")]
+                fn a_held_finger_never_outlives_focus() { !down || focused }
+            }
+        }
+    }
+}
+inline_hold!(InlineHold, false);
+// Focus moves on but the finger stays down: the game keeps steering with nobody touching it.
+inline_hold!(BrokenInlineHold, true);
+
 // UIKit serializes taps, accessibility changes and the hide deadline.
 macro_rules! player_controls {
     ($name:ident, $stale_hit:expr) => {
@@ -568,6 +617,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(PlayerRevision::model(), "pass", root, &mut manifest)?;
     export(BrokenPlayerRevisionRestart::model(), "safety", root, &mut manifest)?;
     export(BrokenPlayerRevisionDrop::model(), "safety", root, &mut manifest)?;
+    export(InlineHold::model(), "pass", root, &mut manifest)?;
+    export(BrokenInlineHold::model(), "safety", root, &mut manifest)?;
     export(PlayerControls::model(), "pass", root, &mut manifest)?;
     export(BrokenPlayerControls::model(), "safety", root, &mut manifest)?;
     fs::write(root.join("manifest.tsv"), manifest)?;

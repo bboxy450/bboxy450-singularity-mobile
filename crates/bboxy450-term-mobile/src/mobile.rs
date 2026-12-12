@@ -561,6 +561,16 @@ impl Parked {
     }
 }
 
+fn contact_of(phase: TouchPhase) -> crate::cartridge::Contact {
+    use crate::cartridge::Contact;
+    match phase {
+        TouchPhase::Started => Contact::Press,
+        TouchPhase::Moved => Contact::Move,
+        TouchPhase::Ended => Contact::Release,
+        TouchPhase::Cancelled => Contact::Cancel,
+    }
+}
+
 struct OpenCartridge {
     name: String,
     worker: Option<crate::cartridge::Cartridge>,
@@ -966,6 +976,24 @@ impl App {
             touch.location.x as f32 / scale,
             touch.location.y as f32 / scale,
         ];
+        // A finger on the focused (or expanded) inline cartridge is the cartridge's: held,
+        // moved, released or cancelled, and the document does not scroll under it. Anywhere
+        // else the document keeps the touch: it scrolls, and a tap focuses a cartridge.
+        #[cfg(target_os = "ios")]
+        {
+            if touch.phase == TouchPhase::Started
+                && self.gesture.is_none()
+                && self.inline.press(touch.id, point)
+            {
+                window.request_redraw();
+                return;
+            }
+            if self.inline.holds(touch.id) {
+                self.inline.follow(contact_of(touch.phase), point);
+                window.request_redraw();
+                return;
+            }
+        }
         let Some(layout) = self.seat_screen(screen, safe) else {
             return;
         };
@@ -1395,14 +1423,10 @@ impl App {
                     return;
                 }
                 cart.finger = Some(touch.id);
-                cart.input.down = true;
-                cart.input.tap = true;
             }
             if cart.finger != Some(touch.id) { return; }
-            cart.input.x = x;
-            cart.input.y = y;
+            crate::cartridge::contact(&mut cart.input, contact_of(touch.phase), [x, y]);
             if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                cart.input.down = false;
                 cart.finger = None;
             }
             window.request_redraw();

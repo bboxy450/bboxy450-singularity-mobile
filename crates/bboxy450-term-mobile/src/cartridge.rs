@@ -202,6 +202,36 @@ impl Cartridge {
     }
 }
 
+/// What one finger does on a cartridge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Contact {
+    Press,
+    Move,
+    Release,
+    /// The system took the touch, or the cartridge lost focus.
+    Cancel,
+}
+
+/// One finger on a cartridge, at `at` in its logical top-left coordinates. A press is one tap
+/// and holds `down`; moves follow the finger; a release lifts it; a cancel lifts it and
+/// withdraws a tap no frame has delivered yet. The full-screen and inline players both use this.
+pub(crate) fn contact(input: &mut Input, contact: Contact, at: [f32; 2]) {
+    match contact {
+        Contact::Press => {
+            input.down = true;
+            input.tap = true;
+        }
+        Contact::Move => {}
+        Contact::Release => input.down = false,
+        Contact::Cancel => {
+            input.down = false;
+            input.tap = false;
+            return;
+        }
+    }
+    [input.x, input.y] = at;
+}
+
 /// The next revision with the old world carried over when its layout matches, drawn once
 /// with the last input. Nothing changes for the running revision if either step fails.
 fn replace(cart: &Cart, bytes: &[u8], input: &Input) -> Result<(Cart, bool, Vec<Draw>), String> {
@@ -342,6 +372,37 @@ mod tests {
         assert_eq!(view.revision, Some((6, false)));
         frame(&mut view, &held);
         assert_eq!(seen(&view), (4, 2, 0, 120));
+    }
+
+    #[test]
+    fn a_finger_presses_once_follows_and_lifts_and_a_cancel_withdraws_its_tap() {
+        let mut input = Input::default();
+        contact(&mut input, Contact::Press, [10., 20.]);
+        assert!(input.down && input.tap && (input.x, input.y) == (10., 20.));
+        input.tap = false; // a frame delivered the tap
+        contact(&mut input, Contact::Move, [30., 40.]);
+        assert!(input.down && !input.tap && (input.x, input.y) == (30., 40.));
+        contact(&mut input, Contact::Release, [31., 41.]);
+        assert!(!input.down && !input.tap && (input.x, input.y) == (31., 41.));
+
+        // Cancelled before any frame ran: no tap, nothing held, the last real point kept.
+        contact(&mut input, Contact::Press, [5., 6.]);
+        contact(&mut input, Contact::Cancel, [-1., -1.]);
+        assert!(!input.down && !input.tap && (input.x, input.y) == (5., 6.));
+
+        // On the real worker: a held press steers, a cancelled press never counts as a tap.
+        let mut view = Cartridge::open(counter(1, 8, ""), || {}).unwrap();
+        let mut input = Input::default();
+        contact(&mut input, Contact::Press, [12., 0.]);
+        contact(&mut input, Contact::Cancel, [0., 0.]);
+        frame(&mut view, &input);
+        assert_eq!(seen(&view), (1, 1, 0, 12));
+        contact(&mut input, Contact::Press, [40., 0.]);
+        frame(&mut view, &input);
+        input.tap = false;
+        contact(&mut input, Contact::Move, [80., 0.]);
+        frame(&mut view, &input);
+        assert_eq!(seen(&view), (1, 3, 1, 80));
     }
 
     #[test]
