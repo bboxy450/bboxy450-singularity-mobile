@@ -380,6 +380,11 @@ impl Display {
         })
     }
 
+    /// Whether the cartridge's picture can be copied into this surface (its stage).
+    fn copies(&self) -> bool {
+        self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+    }
+
     fn draw(
         &mut self,
         window: &Window,
@@ -435,10 +440,11 @@ impl Display {
         };
         self.chrome.begin_frame();
         if let Some((draws, stage)) = cartridge {
+            let copies = self.copies();
             let renderer = self.cartridge.get_or_insert_with(|| bboxy450_wasm::render::Renderer::new(
                 device.clone(), self.chrome.context.queue.clone(), self.config.format));
             let scale = window.scale_factor() as f32;
-            if self.config.usage.contains(wgpu::TextureUsages::COPY_DST) {
+            if copies {
                 // The guest renders at its stage's size and aspect, then lands in the stage;
                 // the cleared frame and the bar take the rest of the screen.
                 let [x, y, w, h] = crate::cartridge::stage_pixels(stage, scale, [size.width, size.height]);
@@ -469,7 +475,8 @@ impl Display {
                     extent,
                 );
             } else {
-                // No copy into this surface: the guest takes the whole frame under the bar.
+                // No copy into this surface: the guest takes the whole frame under the bar, and
+                // `player_rect` gives it the whole screen for its size and touch to match.
                 renderer.draw(&view, size.width, size.height, draws, scale);
                 self.chrome.draw_overlay(list, target(), &mut encoder)?;
             }
@@ -1459,15 +1466,19 @@ impl App {
 
     fn touch(&mut self, window: &Window, touch: Touch) {
         if let Some(cart) = self.cartridge.as_mut() {
-            let (_,safe,scale) = viewport(window);
+            let (screen,safe,scale) = viewport(window);
             let x = touch.location.x as f32 / scale;
             let y = touch.location.y as f32 / scale;
-            let stage = crate::cartridge::stage(safe, BAR);
+            let copies = self.display.as_ref().is_some_and(Display::copies);
+            let stage = crate::cartridge::player_rect(screen, safe, BAR, copies);
             if touch.phase == TouchPhase::Started {
                 if cart.finger.is_some() { return; }
                 if x < safe.x + 80. && y >= safe.y && y < safe.y + BAR {
                     self.cartridge = None;
                     self.pump();
+                    return;
+                }
+                if !crate::cartridge::takes_press(stage, [x, y]) {
                     return;
                 }
                 cart.finger = Some(touch.id);
@@ -1673,7 +1684,8 @@ impl ApplicationHandler for App {
                 let drawn = if let Some(cart) = self.cartridge.as_mut() {
                     #[cfg(target_os = "ios")]
                     shell::players(&[], 0);
-                    let stage = crate::cartridge::stage(safe, BAR);
+                    let copies = self.display.as_ref().is_some_and(Display::copies);
+                    let stage = crate::cartridge::player_rect(screen, safe, BAR, copies);
                     cart.advance(stage);
                     let palette=Palette::of(self.inbox.dark);
                     let mut bar=DrawList::default();

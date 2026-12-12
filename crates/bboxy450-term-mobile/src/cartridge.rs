@@ -215,6 +215,24 @@ pub(crate) fn stage(safe: bbt_ui_model::layout::Rect, bar: f32) -> bbt_ui_model:
     bbt_ui_model::layout::Rect::new(safe.x, safe.y + bar, safe.w.max(1.), (safe.h - bar).max(1.))
 }
 
+/// The rectangle the full-screen player uses for the guest's size, its picture and its
+/// touch: the `stage` when the surface takes a copied picture, else the whole `screen`
+/// (an older surface renders the guest over the full frame, so its input must match).
+pub(crate) fn player_rect(
+    screen: bbt_ui_model::layout::Rect,
+    safe: bbt_ui_model::layout::Rect,
+    bar: f32,
+    copies: bool,
+) -> bbt_ui_model::layout::Rect {
+    if copies { stage(safe, bar) } else { screen }
+}
+
+/// Whether a finger pressed at `at` belongs to the guest: only inside its rectangle.
+/// A finger it took keeps reporting its move, lift and cancel after it leaves.
+pub(crate) fn takes_press(rect: bbt_ui_model::layout::Rect, at: [f32; 2]) -> bool {
+    at[0] >= rect.x && at[0] < rect.right() && at[1] >= rect.y && at[1] < rect.bottom()
+}
+
 /// `stage` in whole pixels `[x, y, w, h]` of a `surface` that many pixels big, at `scale`
 /// pixels per point; never empty and never past the surface's edge.
 pub(crate) fn stage_pixels(stage: bbt_ui_model::layout::Rect, scale: f32, surface: [u32; 2]) -> [u32; 4] {
@@ -481,6 +499,26 @@ mod tests {
         // A stage that would spill past the surface is clipped, and never empty.
         assert_eq!(stage_pixels(Rect::new(380., 830., 50., 50.), 3., [1170, 2532]), [1140, 2490, 30, 42]);
         assert_eq!(stage_pixels(stage(Rect::new(0., 0., 10., 20.), 40.), 2., [20, 40]), [0, 39, 20, 1]);
+    }
+
+    #[test]
+    fn the_player_uses_one_rect_chosen_by_the_surface() {
+        use bbt_ui_model::layout::Rect;
+        let screen = Rect::new(0., 0., 390., 844.);
+        let safe = Rect::new(0., 47., 390., 763.);
+        // A surface that takes a copy: the stage, below the bar.
+        let staged = player_rect(screen, safe, 40., true);
+        assert_eq!((staged.y, staged.h), (87., 723.));
+        assert!(takes_press(staged, [10., 87.]));
+        assert!(!takes_press(staged, [10., 60.]), "the bar and the status bar are not the guest's");
+        assert!(!takes_press(staged, [10., 810.]), "nor is the home indicator");
+        assert_eq!(on_stage(staged, [10., 87.]), [10., 0.]);
+        // A legacy surface without copy: the guest has the whole frame, and input agrees.
+        let full = player_rect(screen, safe, 40., false);
+        assert_eq!((full.x, full.y, full.w, full.h), (0., 0., 390., 844.));
+        assert!(takes_press(full, [10., 60.]) && takes_press(full, [389., 843.]));
+        assert_eq!(on_stage(full, [10., 60.]), [10., 60.]);
+        assert!(!takes_press(full, [390., 10.]), "right and bottom edges are outside");
     }
 
     #[test]
