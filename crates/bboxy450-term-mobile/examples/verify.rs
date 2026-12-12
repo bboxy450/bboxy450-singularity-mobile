@@ -403,7 +403,7 @@ fullscreen_player!(BrokenFullscreenPlayer, true);
 // interleave; a revision applies in arrival order on the worker. A good revision of the same
 // layout keeps the world; a bad one (load or first frame fails) leaves the running one as it was.
 macro_rules! player_revision {
-    ($name:ident, $restart:expr, $drop_busy:expr) => {
+    ($name:ident, $restart:expr, $drop_busy:expr, $early:expr) => {
         bbt_yarn::protocol! {
             pub mod $name {
                 state {
@@ -414,32 +414,39 @@ macro_rules! player_revision {
                     progressed: bool = false;
                     lost: bool = false;
                     dropped: bool = false;
+                    // The worker has answered its first load or frame; `dead` if that failed.
+                    answered: bool = false;
+                    dead: bool = false;
+                    // A revision was handed to a worker that had not answered yet.
+                    early: bool = false;
+                    // That worker then died and took the revision with it.
+                    swallowed: bool = false;
                 }
-                events { Tap; Step; Done; Good; Bad; Apply; }
+                events { Tap; Step; Done; Good; Bad; Apply; FirstOk; FirstFail; Reopen; }
                 on Tap {
                     case touch when true => {
                         set tap = true;
-                        preserve busy, queued, good, progressed, lost, dropped;
+                        preserve busy, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                 }
                 on Step {
-                    case run when !busy => {
+                    case run when !busy && answered && !dead => {
                         set busy = true;
                         set tap = false;
                         set progressed = true;
-                        preserve queued, good, lost, dropped;
+                        preserve queued, good, lost, dropped, answered, dead, early, swallowed;
                     }
-                    case wait when busy => {
-                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                    case wait when busy || !answered || dead => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                 }
                 on Done {
                     case finish when busy => {
                         set busy = false;
-                        preserve tap, queued, good, progressed, lost, dropped;
+                        preserve tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                     case idle when !busy => {
-                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                 }
                 on Good {
@@ -447,45 +454,93 @@ macro_rules! player_revision {
                         set queued = queued || !(busy && $drop_busy);
                         set good = true;
                         set dropped = dropped || (busy && $drop_busy);
-                        preserve busy, tap, progressed, lost;
+                        preserve busy, tap, progressed, lost, answered, dead, early, swallowed;
                     }
                 }
                 on Bad {
                     case arrive when !queued => {
                         set queued = !(busy && $drop_busy);
                         set good = false;
-                        preserve busy, tap, progressed, lost, dropped;
+                        preserve busy, tap, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                     case behind when queued => {
-                        preserve busy, tap, queued, good, progressed, lost, dropped;
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                 }
                 on Apply {
-                    case swap when queued && good => {
+                    // The worker takes a revision only once it has answered and is alive.
+                    case swap when queued && good && !dead && (answered || $early) => {
                         set queued = false;
                         set lost = lost || (progressed && $restart);
                         set progressed = progressed && !$restart;
-                        preserve busy, tap, good, dropped;
+                        set early = early || !answered;
+                        preserve busy, tap, good, dropped, answered, dead, swallowed;
                     }
-                    case refuse when queued && !good => {
+                    case refuse when queued && !good && !dead && (answered || $early) => {
                         set queued = false;
-                        preserve busy, tap, good, progressed, lost, dropped;
+                        preserve busy, tap, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
-                    case nothing when !queued => {
+                    case nothing when !queued || dead || (!answered && !$early) => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
+                    }
+                }
+                on FirstOk {
+                    case play when !answered => {
+                        set answered = true;
+                        set early = false;
+                        preserve busy, tap, queued, good, progressed, lost, dropped, dead, swallowed;
+                    }
+                    case later when answered => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
+                    }
+                }
+                on FirstFail {
+                    case fail when !answered => {
+                        set answered = true;
+                        set dead = true;
+                        set swallowed = swallowed || early;
+                        set early = false;
                         preserve busy, tap, queued, good, progressed, lost, dropped;
+                    }
+                    case later when answered => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
+                    }
+                }
+                on Reopen {
+                    // Recovery: the waiting good revision opens a fresh worker.
+                    #[fair(weak)]
+                    case open when dead && queued && good => {
+                        set dead = false;
+                        set answered = false;
+                        set queued = false;
+                        preserve busy, tap, good, progressed, lost, dropped, early, swallowed;
+                    }
+                    case refuse when dead && queued && !good => {
+                        set queued = false;
+                        preserve busy, tap, good, progressed, lost, dropped, answered, dead, early, swallowed;
+                    }
+                    case nothing when !dead || !queued => {
+                        preserve busy, tap, queued, good, progressed, lost, dropped, answered, dead, early, swallowed;
                     }
                 }
                 #[invariant(id = "PLAYER-REVISION")]
-                fn revisions_keep_the_world_and_are_never_dropped() { !lost && !dropped }
+                fn revisions_keep_the_world_and_are_never_dropped() { !lost && !dropped && !swallowed }
+                #[predicate]
+                fn stranded() { dead && queued && good }
+                #[predicate]
+                fn recovered() { !dead }
+                #[property(id = "PLAYER-RECOVERS", leads_to(stranded, recovered))];
             }
         }
     }
 }
-player_revision!(PlayerRevision, false, false);
+player_revision!(PlayerRevision, false, false, false);
 // The old player: every revision opened a fresh worker, so a compatible one lost the world.
-player_revision!(BrokenPlayerRevisionRestart, true, false);
+player_revision!(BrokenPlayerRevisionRestart, true, false, false);
 // A revision arriving during a step is discarded instead of waiting for the worker.
-player_revision!(BrokenPlayerRevisionDrop, false, true);
+player_revision!(BrokenPlayerRevisionDrop, false, true, false);
+// A revision is handed to a worker before its first answer; a failed first load takes it along.
+player_revision!(BrokenPlayerRevisionEarly, false, false, true);
 
 // The inline player on the main thread: a tap focuses a cartridge; a finger landing on the
 // focused one is held by it until it lifts or is cancelled. Focus leaving (a tap elsewhere,
@@ -617,6 +672,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     export(PlayerRevision::model(), "pass", root, &mut manifest)?;
     export(BrokenPlayerRevisionRestart::model(), "safety", root, &mut manifest)?;
     export(BrokenPlayerRevisionDrop::model(), "safety", root, &mut manifest)?;
+    export(BrokenPlayerRevisionEarly::model(), "safety", root, &mut manifest)?;
     export(InlineHold::model(), "pass", root, &mut manifest)?;
     export(BrokenInlineHold::model(), "safety", root, &mut manifest)?;
     export(PlayerControls::model(), "pass", root, &mut manifest)?;
