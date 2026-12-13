@@ -21,6 +21,7 @@ extern void bboxy450_ios_open_url(const char *url);
 // The seat screen's native inputs; see `mod shell` in src/mobile.rs.
 extern void bboxy450_ios_image(const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_file(const char *name, const uint8_t *bytes, size_t len);
+extern void bboxy450_ios_level(float db);
 extern void bboxy450_ios_voice_wav(const uint8_t *bytes, size_t len);
 extern void bboxy450_ios_voice_ended(const char *error);
 extern void bboxy450_ios_keyboard(float height);
@@ -304,6 +305,9 @@ static void shell_attach(void) {
 // ---- Voice: a recording goes to the Mac, which turns it into text (whisper.cpp).
 
 static AVAudioRecorder *recorder;
+static NSTimer *meter;
+static NSUInteger requestID;
+static void shell_voice(bool start);
 
 static NSURL *voice_file(void) {
     return [NSURL fileURLWithPath:[NSTemporaryDirectory()
@@ -333,16 +337,27 @@ static void voice_begin(void) {
         AVLinearPCMIsBigEndianKey: @NO,
     };
     recorder = [[AVAudioRecorder alloc] initWithURL:voice_file() settings:settings error:&error];
+    recorder.meteringEnabled = YES;
     // Ten minutes is the Mac's limit for one recording.
     if (recorder == nil || ![recorder recordForDuration:600]) {
         recorder = nil;
+        [AVAudioSession.sharedInstance setActive:NO error:NULL];
         bboxy450_ios_voice_ended((error.localizedDescription ?: @"No microphone input").UTF8String);
+        return;
     }
+    meter = [NSTimer scheduledTimerWithTimeInterval:0.045 repeats:YES block:^(NSTimer *tick) {
+        if (!recorder.recording) { shell_voice(false); return; }
+        [recorder updateMeters];
+        bboxy450_ios_level([recorder averagePowerForChannel:0]);
+    }];
 }
 
 static void shell_voice(bool start) {
+    NSUInteger generation = ++requestID;
     if (!start) {
-        if (recorder == nil) return;
+        [meter invalidate];
+        meter = nil;
+        if (recorder == nil) { bboxy450_ios_voice_ended(NULL); return; }
         [recorder stop];
         recorder = nil;
         [AVAudioSession.sharedInstance setActive:NO
@@ -354,6 +369,7 @@ static void shell_voice(bool start) {
     }
     [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != requestID) return;
             if (granted) {
                 voice_begin();
             } else {

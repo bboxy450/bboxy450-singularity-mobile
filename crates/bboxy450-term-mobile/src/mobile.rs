@@ -45,6 +45,7 @@ enum Native {
     File(String, Vec<u8>),
     /// A finished recording: 16 kHz mono 16-bit WAV for the Mac to transcribe.
     VoiceWav(Vec<u8>),
+    Level(f32),
     /// What the Mac heard in the recording.
     Voice(String),
     /// Recording or transcription stopped; `Some` says why it could not run.
@@ -185,6 +186,10 @@ mod shell {
         native(Native::File(name, unsafe { bytes(data, len) }));
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn bboxy450_ios_level(db:f32) {
+        native(Native::Level(db));
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn bboxy450_ios_voice_wav(data: *const u8, len: usize) {
         // SAFETY: main.m passes an NSData's bytes and length.
         native(Native::VoiceWav(unsafe { bytes(data, len) }));
@@ -292,6 +297,9 @@ fn run(event_loop: EventLoop<()>) {
         inline: inline::Cartridges::default(),
         keyboard: 0.,
         recording: false,
+        voice_target: None,
+        voice_busy: false,
+        meter: Default::default(),
         notice: None,
         ime: false,
         #[cfg(target_os = "ios")]
@@ -751,6 +759,9 @@ struct App {
     /// The system keyboard's height in points, 0 when it is down.
     keyboard: f32,
     recording: bool,
+    voice_target: Option<(bool,String)>,
+    voice_busy: bool,
+    meter: bbt_ui::modules::composer::voice::Meter,
     /// One line in the seat bar: why dictation or an upload did not happen.
     notice: Option<String>,
     ime: bool,
@@ -816,27 +827,6 @@ const PAPERCLIP: &[bbt_ui_model::draw::PathCommand] = &[
     Line([10.5, 8.]),
 ];
 
-/// A microphone in a 24-unit box: dictate into the draft.
-const MICROPHONE: &[bbt_ui_model::draw::PathCommand] = &[
-    // capsule
-    Move([9., 6.]),
-    Cubic([[9., 4.34], [10.34, 3.], [12., 3.]]),
-    Cubic([[13.66, 3.], [15., 4.34], [15., 6.]]),
-    Line([15., 11.5]),
-    Cubic([[15., 13.16], [13.66, 14.5], [12., 14.5]]),
-    Cubic([[10.34, 14.5], [9., 13.16], [9., 11.5]]),
-    Line([9., 6.]),
-    // cradle
-    Move([5.5, 11.]),
-    Cubic([[5.5, 14.87], [8.41, 18.], [12., 18.]]),
-    Cubic([[15.59, 18.], [18.5, 14.87], [18.5, 11.]]),
-    // stand
-    Move([12., 18.]),
-    Line([12., 21.]),
-    Move([8.5, 21.]),
-    Line([15.5, 21.]),
-];
-
 /// Stroke a 24-unit icon into a 24-point box whose top-left is `at`.
 fn bar_icon(
     draw: &mut DrawList,
@@ -860,6 +850,49 @@ fn bar_icon(
 }
 
 impl App {
+    fn voice_field(&self) -> Option<(bool,String)> {
+        if self.cartridge.is_some() {return None;}
+        #[cfg(target_os="ios")]
+        if self.inline.focused() {return None;}
+        if let Some(seat)=&self.seat {
+            return seat.shot.mic.map(|_|(true,seat.seat.clone()));
+        }
+        self.inbox.draft_key().map(|key|(false,key))
+    }
+
+    fn cancel_voice(&mut self) {
+        self.voice_target=None;
+        if std::mem::take(&mut self.recording) {shell::voice(false);}
+    }
+
+    fn toggle_voice(&mut self) {
+        if self.recording {
+            self.recording=false;
+            shell::voice(false);
+        } else if !self.voice_busy && self.pair.is_some() && let Some(field)=self.voice_field() {
+            self.voice_target=Some(field);
+            self.voice_busy=true;
+            self.recording=true;
+            self.meter=Default::default();
+            self.voice_status(None,false);
+            shell::voice(true);
+        }
+    }
+
+    fn voice_status(&mut self, text:Option<String>, error:bool) {
+        if self.seat.is_some(){self.notice=text;}else{self.inbox.voice_status(text,error);}
+    }
+
+    fn end_voice(&mut self, error:Option<String>) -> bool {
+        self.recording=false;
+        self.voice_busy=false;
+        if self.voice_target.is_some() && self.voice_target.take()==self.voice_field() {
+            self.voice_status(error,true);
+            return true;
+        }
+        false
+    }
+
     fn stop_scrolling(&mut self) {
         self.gesture = None;
         self.momentum = None;
@@ -879,10 +912,7 @@ impl App {
         let (screen, safe, _) = viewport(&window);
         let size = [screen.w, (safe.bottom() - safe.y - BAR).max(1.)];
         self.sent_size = size;
-        if self.recording {
-            shell::voice(false);
-            self.recording = false;
-        }
+        self.cancel_voice();
         self.notice = None;
         #[cfg(target_os = "ios")]
         let swarm = self.inbox.seat(&id).map_or_else(String::new, |seat| seat.swarm.clone());
@@ -907,10 +937,7 @@ impl App {
         #[cfg(target_os = "ios")]
         self.clear_paste_focus();
         self.stop_scrolling();
-        if self.recording {
-            shell::voice(false);
-            self.recording = false;
-        }
+        self.cancel_voice();
         #[cfg(target_os = "ios")]
         { self.inline = inline::Cartridges::default(); }
         self.seat = None;
@@ -944,8 +971,7 @@ impl App {
         let place = seats.iter().position(|s| s.id == seat.seat);
         let row = place.map(|at| seats[at]);
         let back = Rect::new(0., top, 52., BAR);
-        let mic = Rect::new(screen.w - 62., top, 62., BAR);
-        let attach = Rect::new(mic.x - 44., top, 44., BAR);
+        let attach = Rect::new(screen.w - 48., top, 44., BAR);
         bar_label(&mut list, [16., top + 5.], "‹", 24., 500, palette.accent);
         let mut x = back.right();
         if let Some(row) = row {
@@ -972,28 +998,6 @@ impl App {
             PAPERCLIP,
             palette.accent,
         );
-        if self.recording {
-            list.rect(
-                Rect::new(mic.x + 2., top + 7., mic.w - 10., BAR - 14.),
-                13.,
-                bbt_ui_model::draw::Color::hex("#d8453f"),
-            );
-            bar_label(
-                &mut list,
-                [mic.x + 12., top + 11.],
-                "Stop",
-                14.,
-                700,
-                bbt_ui_model::draw::Color::hex("#ffffff"),
-            );
-        } else {
-            bar_icon(
-                &mut list,
-                [mic.x + 19., top + 8.],
-                MICROPHONE,
-                palette.accent,
-            );
-        }
         let view_top = top + BAR;
         let bottom = if self.keyboard > 0. {
             screen.h - self.keyboard
@@ -1010,6 +1014,13 @@ impl App {
             over.clip(view, [0.; 4]);
             crate::inbox::shift_list(&seat.shot.over, [view.x, view.y], &mut over);
             over.unclip();
+        }
+        let mut mic=Rect::new(0.,0.,0.,0.);
+        if cfg!(target_os="ios") && let Some(mut r)=seat.shot.mic {
+            r.x+=view.x;
+            r.y+=view.y;
+            mic=r;
+            self.meter.paint(&mut over,r,self.recording,self.voice_busy);
         }
         Some(SeatScreen {
             list,
@@ -1135,11 +1146,7 @@ impl App {
                 match hit.map(|(_, bar)| *bar) {
                     Some(Bar::Back) => self.close_seat(),
                     Some(Bar::Attach) => shell::attach(),
-                    Some(Bar::Mic) => {
-                        self.recording = !self.recording;
-                        self.notice = None;
-                        shell::voice(self.recording);
-                    }
+                    Some(Bar::Mic) => self.toggle_voice(),
                     None => {
                         if let Some(seat) = &self.seat {
                             seat.send(seat::Input::Tap(local));
@@ -1175,6 +1182,7 @@ impl App {
 
     /// Platform events, the seat's frames and the keyboard it wants.
     fn pump_seat(&mut self) {
+        if self.voice_target.is_some() && self.voice_target!=self.voice_field(){self.cancel_voice();}
         let events: Vec<Native> = std::mem::take(&mut *NATIVE.lock().unwrap());
         for event in events {
             match event {
@@ -1200,10 +1208,8 @@ impl App {
                     }
                 }
                 Native::Keyboard(height) => self.keyboard = height,
-                Native::VoiceEnded(error) => {
-                    self.recording = false;
-                    self.notice = error;
-                }
+                Native::Level(db) => if self.recording {self.meter.sample(db);},
+                Native::VoiceEnded(error) => {self.end_voice(error);}
                 Native::Png(bytes) => {
                     if let Some(seat) = &self.seat {
                         seat.send(seat::Input::Png(bytes));
@@ -1216,15 +1222,16 @@ impl App {
                 }
                 Native::VoiceWav(wav) => {
                     self.recording = false;
-                    let Some(pair) = self.pair.clone() else {
+                    let Some(pair) = self.pair.clone().filter(|_|self.voice_target.is_some()) else {
+                        self.end_voice(None);
                         continue;
                     };
                     // A WAV header alone is 44 bytes: nothing was recorded.
                     if wav.len() <= 44 {
-                        self.notice = Some("Nothing was recorded".into());
+                        self.end_voice(Some("Nothing was recorded".into()));
                         continue;
                     }
-                    self.notice = Some("Transcribing on your Mac…".into());
+                    self.voice_status(Some("Transcribing on your Mac…".into()),false);
                     let spawned = std::thread::Builder::new()
                         .name("bboxy-voice".into())
                         .spawn(move || {
@@ -1234,15 +1241,14 @@ impl App {
                             });
                         });
                     if spawned.is_err() {
-                        self.notice = Some("Voice could not start".into());
+                        self.end_voice(Some("Voice could not start".into()));
                     }
                 }
                 Native::Voice(text) => {
-                    self.notice = text.is_empty().then(|| "No speech heard".into());
-                    if let Some(seat) = &self.seat
-                        && !text.is_empty()
-                    {
-                        seat.send(seat::Input::Commit(text));
+                    let text=text.trim();
+                    if self.end_voice(text.is_empty().then(||"No speech heard".into())) && !text.is_empty() {
+                        if let Some(seat)=&self.seat {seat.send(seat::Input::Insert(text.into()));}
+                        else {self.inbox.type_text(text);}
                     }
                 }
             }
@@ -1531,6 +1537,12 @@ impl App {
             TouchPhase::Ended if !gesture.stopped_scroll => {
                 let (screen, safe, _) = viewport(window);
                 let frame = self.inbox.layout(screen, safe);
+                if cfg!(target_os="ios") && frame.mic.is_some_and(|r|seat::hit(r,point)) {
+                    self.toggle_voice();
+                    self.gesture=None;
+                    window.request_redraw();
+                    return;
+                }
                 let held = gesture.started.elapsed() >= Duration::from_millis(450);
                 #[cfg(target_os = "ios")]
                 if held && frame.draft.is_some_and(|r| seat::hit(r, point)) {
@@ -1583,7 +1595,7 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
-            match event_loop.create_window(Window::default_attributes().with_title("bboxy")) {
+            match event_loop.create_window(Window::default_attributes().with_title("Singularity")) {
                 Ok(window) => self.window = Some(Arc::new(window)),
                 Err(error) => {
                     report(&format!("BBOXY_INBOX_ERROR {error}"));
@@ -1707,7 +1719,10 @@ impl ApplicationHandler for App {
                         display.draw(&window, &layout.list, Some(&layout.over), images, None)
                     }
                     None => {
-                        let frame = self.inbox.layout(screen, safe);
+                        let mut frame = self.inbox.layout(screen, safe);
+                        if cfg!(target_os="ios") && let Some(r)=frame.mic {
+                            self.meter.paint(&mut frame.draw,r,self.recording,self.voice_busy);
+                        }
                         #[cfg(target_os = "ios")]
                         shell::players(&[], 0);
                         let Some(display) = &mut self.display else {

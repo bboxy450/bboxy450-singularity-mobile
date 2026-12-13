@@ -700,6 +700,7 @@ pub(crate) struct Frame {
     bar: Vec<(Rect, Action)>,
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) draft: Option<Rect>,
+    pub(crate) mic: Option<Rect>,
 }
 
 impl Frame {
@@ -1727,6 +1728,10 @@ impl Inbox {
         }
     }
 
+    pub(crate) fn voice_status(&mut self, text: Option<String>, error: bool) {
+        self.notice=text.map(|value|(value,error));
+    }
+
     pub(crate) fn type_text(&mut self, text: &str) {
         let Some(key) = self.draft_key() else {
             return;
@@ -1810,6 +1815,7 @@ impl Inbox {
                 return;
             }
             Action::CancelDraft => {
+                self.focus = None;
                 if let Some(to) = self.compose.take() {
                     self.drafts.remove(&to.key());
                 }
@@ -1992,48 +1998,18 @@ impl Inbox {
         let mut above = Vec::new();
         let mut draft = None;
         // The composer is outside the scrolling list and stays above the keyboard.
-        match &self.compose {
-            Some(to @ Compose::RenameSwarm(_)) => {
-                let bar = Rect::new(x, y, width, CONTROL);
-                let rename = Rect::new(bar.right() - 86., bar.y, 86., bar.h);
-                let cancel = Rect::new(rename.x - 92., bar.y, 84., bar.h);
-                let input = Rect::new(bar.x, bar.y, (cancel.x - bar.x - 8.).max(0.), bar.h);
-                let title = self
-                    .drafts
-                    .get(&to.key())
-                    .filter(|draft| !draft.is_empty())
-                    .map_or("New swarm name", String::as_str);
-                draft = Some(input);
-                above.extend([(rename, Action::Send), (cancel, Action::CancelDraft)]);
-                for (bounds, title, fill) in [
-                    (input, title, palette.focus),
-                    (rename, "Rename", choice),
-                    (cancel, "Cancel", choice),
-                ] {
-                    draw.rect(bounds, 8., fill);
-                    self.label(
-                        &mut draw,
-                        Rect::new(
-                            bounds.x + 12.,
-                            bounds.y + 11.,
-                            (bounds.w - 24.).max(0.),
-                            22.,
-                        ),
-                        title,
-                        15.,
-                        600,
-                        accent,
-                    );
-                }
-                y += CONTROL + GAP;
-            }
-            Some(to @ (Compose::Seat(id) | Compose::Swarm(id))) => {
-                let (kind, label) = if matches!(to, Compose::Seat(_)) {
-                    ("seat", self.seat(id).map_or("seat", |s| s.name.as_str()))
-                } else {
-                    ("swarm", self.swarm_name(id))
-                };
-                let text = self.drafts.get(&to.key()).cloned().unwrap_or_default();
+        let mut mic = None;
+        let target = match &self.compose {
+            Some(Compose::RenameSwarm(_)) => Some(("rename","New swarm name",Action::Send)),
+            Some(Compose::Seat(id)) => Some(("seat",self.seat(id).map_or("seat",|s|s.name.as_str()),Action::Send)),
+            Some(Compose::Swarm(id)) => Some(("swarm",self.swarm_name(id),Action::Send)),
+            None => self.focus.and_then(|i| {
+                let Card::Question(q)=self.card(i)? else { return None };
+                Some(("answer",if matches!(q.form(),Form::Number) {"Enter a number"} else {"Enter an answer"},Action::Submit(i)))
+            }),
+        };
+        if let Some((kind,label,send))=target {
+                let text = self.draft_key().and_then(|k|self.drafts.get(&k)).cloned().unwrap_or_default();
                 let caret = text.encode_utf16().count();
                 let composer = composer::Composer {
                     to: vec![composer::Address {
@@ -2063,14 +2039,13 @@ impl Inbox {
                 {
                     paint_at(&layout, ui_ctx, [0., 0.], &mut draw);
                     draft = Some(regions.body);
-                    above.push((regions.send_rect(), Action::Send));
+                    mic = regions.mic;
+                    above.push((regions.send_rect(), send));
                     if let Some(cancel) = regions.cancel_rect() {
                         above.push((cancel, Action::CancelDraft));
                     }
                     y += layout.rect.h + GAP;
                 }
-            }
-            None => {}
         }
         let clip = Rect::new(x, y, width, (safe.bottom() - y - 8.).max(0.));
         // The same geometry sets the scroll range, paint and hit targets.
@@ -2090,6 +2065,7 @@ impl Inbox {
                 holds,
                 bar: above,
                 draft,
+                mic,
             };
         }
         draw.clip(clip, [0.; 4]);
@@ -2328,11 +2304,6 @@ impl Inbox {
                     600,
                     accent,
                 );
-                if self.compose.is_none() && matches!(action, Action::Edit(i) if self.focus == Some(i)) {
-                    let top = bounds.y.max(clip.y);
-                    let bottom = bounds.bottom().min(clip.bottom());
-                    draft = Some(Rect::new(bounds.x, top, bounds.w, (bottom - top).max(0.)));
-                }
                 controls.push((bounds, action));
             }
         }
@@ -2345,6 +2316,7 @@ impl Inbox {
                 holds,
                 bar: above,
                 draft,
+                mic,
             };
         };
         // A sheet takes every tap: its rows, then anywhere else closes it.
@@ -2435,6 +2407,7 @@ impl Inbox {
             holds,
             bar: above,
             draft: None,
+            mic: None,
         }
     }
 
@@ -2675,6 +2648,9 @@ mod tests {
         let mut inbox = Inbox::fixture();
         inbox.act(Action::Edit(3));
         let editing = inbox.layout(SCREEN, SAFE);
+        assert!(editing.draft.is_some());
+        #[cfg(target_os="macos")]
+        assert!(editing.mic.is_some());
         assert!(matches!(
             editing.hit([80., editing.clip.y + 110.]),
             Some(Action::Edit(3))

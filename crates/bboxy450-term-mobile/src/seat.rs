@@ -39,7 +39,6 @@ pub(crate) enum Input {
     /// The bridge has events, or an animation frame is due.
     Wake,
     Insert(String),
-    Commit(String),
     Backspace,
     Enter,
     Tap([f32; 2]),
@@ -62,6 +61,7 @@ pub(crate) struct Shot {
     pub(crate) images: Vec<Arc<Image>>,
     /// The composer has focus: the system keyboard should be up.
     pub(crate) keyboard: bool,
+    pub(crate) mic: Option<Rect>,
     #[cfg(target_os = "ios")]
     pub(crate) draft: Option<Rect>,
     pub(crate) size: [f32; 2],
@@ -268,7 +268,6 @@ fn run(
                 Input::Size(next) => size = next,
                 Input::Dark(next) => dark = next,
                 Input::Insert(text) => view.edit(ui::text_edit::Command::Insert(text)),
-                Input::Commit(text) => view.edit(ui::text_edit::Command::Commit(text)),
                 Input::Backspace => view.edit(ui::text_edit::Command::Delete { backwards: true }),
                 Input::Enter => {
                     if !view.approval_key(ui::modules::approval::Key::Enter, &bridge)
@@ -364,6 +363,9 @@ fn run(
             over,
             images,
             keyboard,
+            mic: view.frame.layout.as_ref()
+                .and_then(|layout| composer::Regions::new(layout).ok())
+                .and_then(|regions| regions.mic),
             #[cfg(target_os = "ios")]
             draft: view.frame.layout.as_ref()
                 .and_then(|layout| composer::Regions::new(layout).ok())

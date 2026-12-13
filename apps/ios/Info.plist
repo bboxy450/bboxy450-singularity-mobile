@@ -16,7 +16,7 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
     <key>CFBundleName</key>
     <string>bboxy450-singularity-mobile</string>
     <key>CFBundleDisplayName</key>
-    <string>singularity</string>
+    <string>Singularity</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

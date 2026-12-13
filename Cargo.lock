@@ -282,6 +282,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bboxy450-servitor"
+version = "0.2.0"
+
+[[package]]
 name = "bboxy450-term-desktop-core"
 version = "0.2.0"
 dependencies = [
@@ -341,6 +345,7 @@ dependencies = [
 name = "bboxy450-wasm"
 version = "0.2.0"
 dependencies = [
+ "bboxy450-servitor",
  "bytemuck",
  "pollster",
  "wasmtime",
