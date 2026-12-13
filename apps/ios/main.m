@@ -373,7 +373,7 @@ static void shell_voice(bool start) {
             if (granted) {
                 voice_begin();
             } else {
-                bboxy450_ios_voice_ended("Allow the microphone for bboxy in Settings");
+                bboxy450_ios_voice_ended("Allow microphone access for Singularity in Settings");
             }
         });
     }];

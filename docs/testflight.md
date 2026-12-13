@@ -22,7 +22,7 @@ make testflight    # clean-tree archive, then one upload to App Store Connect
 | Fact | Value |
 | --- | --- |
 | Bundle ID | `com.bboxy450.term.mobile` (`apps/ios/Info.plist`) |
-| Name on the home screen | `singularity` (`CFBundleDisplayName` in the app plist) |
+| Name on the home screen | `Singularity` (`CFBundleDisplayName` in the app plist) |
 | Team | `UQB3368A84`, Wild Honey on the Porch, LLC (`ASC_TEAM_ID` overrides it) |
 | Version | `CFBundleShortVersionString` in `apps/ios/Info.plist` (0.1.0) |
 | Build number | `git rev-list --count HEAD`, or `BUILD=n` to override it. Apple refuses a number it has already received |

@@ -1,6 +1,6 @@
-# bboxy450-singularity-mobile
+# Singularity for mobile
 
-A phone app for bboxy450-singularity on your Mac. Most work stays on the Mac; the
+A phone app for Singularity on your Mac. Most work stays on the Mac; the
 phone watches and steers.
 
 - **Swarms and seats.** Every swarm with its seats and their live state: working,
@@ -31,13 +31,13 @@ phone watches and steers.
   the Mac under `run/phone/files`; the draft gets the path).
 - **Light and dark** follow the system.
 
-The app dials the Mac's phone door over Tailscale (bboxy450-singularity
+The app dials the Mac's phone door over Tailscale (Singularity
 `crates/bbt-mux/src/phone_door.rs`, port 47450). To pair it, create
 `~/Library/Application Support/bboxy450-term/run/phone/token` (64 hex
-characters, mode 0600), restart bboxy450-singularity, and open the link written to
+characters, mode 0600), restart Singularity, and open the link written to
 `run/phone/pair-url` on the phone, for example by scanning it as a QR code with
 the Camera. Until it is paired, the app shows one line saying so. It draws the same Rust UI kit as
-[bboxy450-singularity](https://github.com/bboxy450/bboxy450-singularity), pinned under
+[Singularity](https://github.com/bboxy450/bboxy450-singularity), pinned under
 `vendor/bboxy450-term`.
 
 Start on an Apple silicon Mac with Xcode and an iOS simulator runtime from iOS 17 through 26,
