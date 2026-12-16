@@ -86,6 +86,9 @@ pub(crate) struct Seat {
     title: String,
     #[serde(default)]
     detail: Option<String>,
+    /// The titles of the tasks assigned to the seat, first assigned first.
+    #[serde(default)]
+    tasks: Vec<String>,
 }
 
 impl Seat {
@@ -115,11 +118,16 @@ impl Seat {
         row.title = self.title.clone();
         row.activity = self.activity();
         row.attention = matches!(row.activity, Activity::Waiting(_));
-        // The second line only when it adds to the title.
-        row.subtitle = self
-            .detail
-            .clone()
-            .filter(|detail| !detail.is_empty() && *detail != self.title);
+        // The second line is what the seat is working on: its task, and how many more
+        // it holds. Without a task, the detail, only when it adds to the title.
+        row.subtitle = match self.tasks.as_slice() {
+            [] => self
+                .detail
+                .clone()
+                .filter(|detail| !detail.is_empty() && *detail != self.title),
+            [only] => Some(only.clone()),
+            [first, more @ ..] => Some(format!("{first} +{}", more.len())),
+        };
         // A row a finger can hit; the desktop's is sized for a pointer.
         row.row_height = Some(44.);
         row
@@ -2688,13 +2696,15 @@ mod tests {
         inbox.receive(Incoming::Seats(vec![
             json!({"id":"A1","name":"vesper","role":"solo","harness":"bboxy450-harness","swarm":"W1","swarm_name":"term","rich":true,"activity":{"kind":"active"},"title":"t","detail":"cargo test"}),
             json!({"id":"B1","name":"shell","role":"executor","harness":"zsh","swarm":"W2","swarm_name":"docs","activity":{"kind":"idle"},"title":""}),
-            json!({"id":"A2","name":"corvin","role":"architect","harness":"bboxy450-harness","swarm":"W1","swarm_name":"term","rich":true,"activity":{"kind":"waiting","waiting":"question"},"title":""}),
+            json!({"id":"A2","name":"corvin","role":"architect","harness":"bboxy450-harness","swarm":"W1","swarm_name":"term","rich":true,"activity":{"kind":"waiting","waiting":"question"},"title":"","tasks":["Fix the header","Write the spec"]}),
         ]));
         inbox.dark = false;
         let frame = inbox.layout(SCREEN, SAFE);
         frame.draw.validate().unwrap();
         let text = labels(&frame);
         let at = |label: &str| text.iter().position(|t| *t == label).expect(label);
+        // A seat says what it is working on: its task, and how many more it holds.
+        assert!(text.contains(&"Fix the header +1"), "{text:?}");
         // The desktop card sets swarm names and roles in capitals.
         assert!(at("TERM") < at("vesper") && at("vesper") < at("corvin"));
         assert!(at("corvin") < at("DOCS") && at("DOCS") < at("shell"));
