@@ -300,6 +300,20 @@ pub(crate) struct Peer {
     pub(crate) usage: Option<Value>,
 }
 
+/// Which parked Mac to open in place of the open one: the first reachable Mac,
+/// once the open one has failed to answer and the person did not pick it. One
+/// Mac out of reach never leaves the phone without the others' seats and tasks.
+pub(crate) fn reachable_instead(
+    open_unreachable: bool,
+    chosen: bool,
+    parked_online: impl IntoIterator<Item = bool>,
+) -> Option<usize> {
+    if !open_unreachable || chosen {
+        return None;
+    }
+    parked_online.into_iter().position(|online| online)
+}
+
 /// The band colour of a machine card: the desktop's Hosts section.
 const MACHINE: &str = bbt_ui_model::TOKENS.color.section.hosts;
 
@@ -876,6 +890,11 @@ impl Inbox {
     /// Whether the link to this Mac is up.
     pub(crate) fn online(&self) -> bool {
         self.status.starts_with("Connected")
+    }
+
+    /// Whether the last attempt to reach this Mac failed (the link says so).
+    pub(crate) fn unreachable(&self) -> bool {
+        self.status.contains(" unreachable · ")
     }
 
     /// This Mac as another Mac's list shows it.
@@ -3341,5 +3360,28 @@ mod tests {
         inbox.act(Action::Pick(0));
         assert_eq!(inbox.forget.take(), Some(Some(0)));
         assert_eq!(inbox.peer().seats, 1);
+    }
+
+    // A laptop on another network, paired last, opens first and cannot be
+    // reached: the phone opens the first reachable Mac instead. Not while the
+    // open Mac is still connecting, not when the person opened it on purpose,
+    // and not when no other Mac is up.
+    #[test]
+    fn an_unreachable_mac_yields_to_a_reachable_one_unless_chosen() {
+        for (open_down, chosen, parked, want) in [
+            (true, false, vec![false, true, true], Some(1)),
+            (false, false, vec![true], None),
+            (true, true, vec![true], None),
+            (true, false, vec![false, false], None),
+            (true, false, vec![], None),
+        ] {
+            assert_eq!(reachable_instead(open_down, chosen, parked.clone()), want, "{open_down} {chosen} {parked:?}");
+        }
+        let mut inbox = Inbox::paired("laptop");
+        assert!(!inbox.unreachable(), "connecting is not unreachable");
+        inbox.receive(Incoming::Status("laptop unreachable · timed out".into()));
+        assert!(inbox.unreachable());
+        inbox.receive(Incoming::Status("Connected to laptop".into()));
+        assert!(!inbox.unreachable() && inbox.online());
     }
 }

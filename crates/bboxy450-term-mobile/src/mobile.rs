@@ -289,6 +289,7 @@ fn run(event_loop: EventLoop<()>) {
         link: None,
         pair: None,
         parked: Vec::new(),
+        chosen: false,
         loaded: false,
         auto_open: std::env::var("BBOXY_OPEN_SEAT").ok(),
         scroll_end: std::env::var_os("BBOXY_SCROLL_END").is_some(),
@@ -744,6 +745,8 @@ struct App {
     pair: Option<Pair>,
     /// The other paired Macs, each with its link up and its own list filling.
     parked: Vec<Parked>,
+    /// The person opened the open Mac themselves; it stays open while unreachable.
+    chosen: bool,
     /// The stored pairs have been read.
     loaded: bool,
     /// `BBOXY_OPEN_SEAT=<name>`: open this harness seat once the Mac lists it, so a
@@ -1356,6 +1359,7 @@ impl App {
             self.link = None;
         }
         self.parked.retain(|mac| mac.pair.host != pair.host);
+        self.chosen = false;
         self.open_mac(Parked::start(pair));
         self.save_pairs();
     }
@@ -1427,6 +1431,7 @@ impl App {
         {
             let mac = self.parked.remove(index);
             self.open_mac(mac);
+            self.chosen = true;
             self.save_pairs();
             changed = true;
         }
@@ -1448,6 +1453,16 @@ impl App {
                 mac.inbox.receive(message);
                 changed = true;
             }
+        }
+        if changed
+            && let Some(index) = crate::inbox::reachable_instead(
+                self.inbox.unreachable(),
+                self.chosen,
+                self.parked.iter().map(|mac| mac.inbox.online()),
+            )
+        {
+            let mac = self.parked.remove(index);
+            self.open_mac(mac);
         }
         if changed {
             self.inbox.peers = self.parked.iter().map(|mac| mac.inbox.peer()).collect();
