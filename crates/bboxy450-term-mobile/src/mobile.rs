@@ -979,11 +979,14 @@ impl App {
             mic=r;
             self.meter.paint(&mut over,r,self.recording,self.voice_busy);
         }
-        // The paperclip sits in the composer, left of the microphone and its size.
+        // The paperclip sits in the composer just left of the microphone, at its size.
         let mut attach=Rect::new(0.,0.,0.,0.);
         if let Some(mut r)=seat.shot.clip {
             r.x+=view.x;
             r.y+=view.y;
+            if mic.w>0. {
+                r.x=mic.x-r.w-2.;
+            }
             attach=r;
             bbt_ui::modules::composer::voice::paint_clip(&mut over,r);
         }
