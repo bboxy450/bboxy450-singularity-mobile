@@ -985,7 +985,8 @@ impl App {
             r.x+=view.x;
             r.y+=view.y;
             if mic.w>0. {
-                r.x=mic.x-r.w-2.;
+                // Icon centres 28 pt apart: closer than the mic is to send.
+                r.x=mic.x+mic.w/2.-28.-r.w/2.;
             }
             attach=r;
             bbt_ui::modules::composer::voice::paint_clip(&mut over,r);
