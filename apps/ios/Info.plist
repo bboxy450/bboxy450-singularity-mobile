@@ -20,7 +20,7 @@ Policy: https://github.com/bboxy450/bboxy450-term-mobile/blob/main/ATTRIBUTION.m
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.7</string>
+    <string>0.3.8</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleSupportedPlatforms</key>

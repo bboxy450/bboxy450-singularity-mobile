@@ -49,8 +49,10 @@ pub(crate) enum Input {
     Size([f32; 2]),
     Dark(bool),
     Png(Vec<u8>),
-    /// A file to put on the Mac; its path there is inserted into the draft.
+    /// A file to put on the Mac; once there it is attached by path, as on the desktop.
     File(String, Vec<u8>),
+    /// A file now on the Mac at this path, of this many bytes.
+    Uploaded(std::path::PathBuf, u64),
 }
 
 /// What the app paints: the view's frame at its own origin.
@@ -62,6 +64,8 @@ pub(crate) struct Shot {
     /// The composer has focus: the system keyboard should be up.
     pub(crate) keyboard: bool,
     pub(crate) mic: Option<Rect>,
+    /// The attach button left of the microphone.
+    pub(crate) clip: Option<Rect>,
     #[cfg(target_os = "ios")]
     pub(crate) draft: Option<Rect>,
     pub(crate) size: [f32; 2],
@@ -196,7 +200,7 @@ fn run(
     view.anim = Clock::live(false);
     bboxy450_harness::gateway::unix::UnixClient::set_catch_up(CATCH_UP_ITEMS);
     #[cfg(target_os = "ios")]
-    bridge.set_image_preparation(Some(crate::mobile::inline::preparation(swarm)));
+    bridge.set_image_preparation(Some(crate::mobile::inline::preparation(swarm, pair.clone())));
     let history = if idle {
         bbt_rt::handle().block_on(async {
             let mut start = None;
@@ -283,12 +287,17 @@ fn run(
                     let _ = std::thread::Builder::new()
                         .name("bboxy-upload".into())
                         .spawn(move || {
-                            let text = match relay::upload(&pair, "file", &name, &bytes) {
-                                Ok(path) => format!("{path} "),
-                                Err(error) => format!("[{name} not uploaded: {error}] "),
+                            let input = match relay::upload(&pair, "file", &name, &bytes) {
+                                Ok(path) => Input::Uploaded(path.into(), bytes.len() as u64),
+                                Err(error) => {
+                                    Input::Insert(format!("[{name} not uploaded: {error}] "))
+                                }
                             };
-                            let _ = own.send(Input::Insert(text));
+                            let _ = own.send(input);
                         });
+                }
+                Input::Uploaded(path, bytes) => {
+                    view.intake(Intake::Remote { path, bytes }, &bridge)
                 }
                 Input::Drag(at, dy) => {
                     view.wheel(at, dy);
@@ -366,6 +375,9 @@ fn run(
             mic: view.frame.layout.as_ref()
                 .and_then(|layout| composer::Regions::new(layout).ok())
                 .and_then(|regions| regions.mic),
+            clip: view.frame.layout.as_ref()
+                .and_then(|layout| composer::Regions::new(layout).ok())
+                .and_then(|regions| regions.clip),
             #[cfg(target_os = "ios")]
             draft: view.frame.layout.as_ref()
                 .and_then(|layout| composer::Regions::new(layout).ok())

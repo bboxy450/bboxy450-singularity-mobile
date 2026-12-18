@@ -18,6 +18,22 @@ SWARM = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 VERSION = {"major": 1, "minor": 3}
 
 
+SHOT = "file:///tmp/bboxy450-smoke-shot.png"
+ORANGE = (255, 122, 0)
+
+
+def shot_png(width=160, height=80):
+    # A solid orange PNG the door serves for the chat image; the Mac file never exists.
+    import struct
+    import zlib
+    row = b"\x00" + bytes(ORANGE) * width
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(row * height)) + chunk(b"IEND", b""))
+
+
 def transcript():
     meta = {"session": SESSION, "cwd": "/tmp", "profile": "fixture", "protocol": VERSION,
             "fork": None, "harness": "fixture", "created_ms": 0}
@@ -36,7 +52,11 @@ def transcript():
         starts.append(len(events))
         events.append({"type": "turn_started", "turn": turn})
         item(turn, {"kind": "user_message", "blocks": [{"type": "text", "text": metal + " question"}]})
-        item(turn, {"kind": "agent_message", "markdown": metal + " answer"})
+        markdown = metal + " answer"
+        if metal == "Silver":
+            # A seat names an image on the Mac by path; the phone fetches it through the door.
+            markdown += f"\n\n![shot]({SHOT})"
+        item(turn, {"kind": "agent_message", "markdown": markdown})
         if index == 2:
             for _ in range(24):
                 item(turn, {"kind": "usage", "usage": {"input_tokens": 2, "output_tokens": 1}})
@@ -62,6 +82,11 @@ def door(udid, paired_simulator):
                 if "seats" in request:
                     send({"seats": [{"id": SEAT, "name": NAME, "swarm": SWARM, "swarm_name": "Fixture",
                                      "rich": True, "harness": "bboxy450-harness", "activity": {"kind": "idle"}}]})
+                elif "image" in request:
+                    assert request["image"]["path"] == SHOT, request
+                    png = shot_png()
+                    send({"image": {"len": len(png)}})
+                    self.wfile.write(png)
                 elif "board" in request:
                     send({"board": {"swarm": SWARM, "tasks": [], "messages": []}})
                 elif "harness" in request:
@@ -123,4 +148,11 @@ def check(udid, attached, smoke):
         return shows_two_exchanges(smoke.Shot(shot), smoke.near, smoke.INK)
 
     smoke.until("two populated questions, answers and Done receipts", visible, seconds=30)
-    print(f"Finished desktop chat opened with both recent exchanges and Done: {shot}")
+
+    def image_drawn():
+        smoke.output(*smoke.IOS, "io", udid, "screenshot", shot)
+        picture = smoke.Shot(shot)
+        return picture.ink_samples(ORANGE, picture.height // 8, picture.height * 4 // 5) >= 30
+
+    smoke.until("the chat image fetched from the Mac is drawn", image_drawn, seconds=30)
+    print(f"Finished desktop chat opened with both recent exchanges, Done and its image: {shot}")

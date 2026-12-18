@@ -267,6 +267,26 @@ pub(crate) fn upload(pair: &Pair, kind: &str, name: &str, bytes: &[u8]) -> Resul
     }
 }
 
+/// An image a seat named by path on the Mac (`file:///…`, `/…`, `~/…`): its raw bytes.
+pub(crate) fn image(pair: &Pair, path: &str) -> Result<Vec<u8>, String> {
+    let (mut reader, mut stream) = dial(pair)?;
+    request(&mut stream, &json!({"image":{"path":path}}))?;
+    let answer = reply(&mut reader)?;
+    let Some(len) = answer["image"]["len"].as_u64() else {
+        return Err(answer["image"]["error"]
+            .as_str()
+            .unwrap_or("image refused")
+            .to_owned());
+    };
+    if len > 16 * 1024 * 1024 {
+        return Err("image too large".into());
+    }
+    let mut bytes = vec![0u8; len as usize];
+    reader.get_ref().set_read_timeout(Some(Duration::from_secs(30))).ok();
+    reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 /// What was said in a recording (16 kHz mono 16-bit WAV): the Mac runs whisper.cpp on it.
 pub(crate) fn transcribe(pair: &Pair, wav: &[u8]) -> Result<String, String> {
     let (mut reader, mut stream) = dial(pair)?;

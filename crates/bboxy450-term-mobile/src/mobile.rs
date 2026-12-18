@@ -813,45 +813,6 @@ fn bar_label(
     );
 }
 
-use bbt_ui_model::draw::PathCommand::{Cubic, Line, Move};
-
-/// A paperclip in a 24-unit box: attach a photo or a file.
-const PAPERCLIP: &[bbt_ui_model::draw::PathCommand] = &[
-    Move([16., 7.5]),
-    Line([16., 16.5]),
-    Cubic([[16., 18.71], [14.21, 20.5], [12., 20.5]]),
-    Cubic([[9.79, 20.5], [8., 18.71], [8., 16.5]]),
-    Line([8., 6.]),
-    Cubic([[8., 4.62], [9.12, 3.5], [10.5, 3.5]]),
-    Cubic([[11.88, 3.5], [13., 4.62], [13., 6.]]),
-    Line([13., 16.]),
-    Cubic([[13., 16.69], [12.44, 17.25], [11.75, 17.25]]),
-    Cubic([[11.06, 17.25], [10.5, 16.69], [10.5, 16.]]),
-    Line([10.5, 8.]),
-];
-
-/// Stroke a 24-unit icon into a 24-point box whose top-left is `at`.
-fn bar_icon(
-    draw: &mut DrawList,
-    at: [f32; 2],
-    icon: &[bbt_ui_model::draw::PathCommand],
-    color: bbt_ui_model::draw::Color,
-) {
-    draw.push(bbt_ui_model::draw::Prim::Path {
-        origin: at,
-        scale: 1.,
-        points: icon.into(),
-        stroke: bbt_ui_model::draw::PathStroke {
-            width: 1.8,
-            cap: bbt_ui_model::draw::LineCap::Round,
-            join: bbt_ui_model::draw::LineJoin::Round,
-            ..Default::default()
-        },
-        color,
-        fill: None,
-    });
-}
-
 impl App {
     fn voice_field(&self) -> Option<(bool,String)> {
         if self.cartridge.is_some() {return None;}
@@ -974,7 +935,6 @@ impl App {
         let place = seats.iter().position(|s| s.id == seat.seat);
         let row = place.map(|at| seats[at]);
         let back = Rect::new(0., top, 52., BAR);
-        let attach = Rect::new(screen.w - 48., top, 44., BAR);
         bar_label(&mut list, [16., top + 5.], "‹", 24., 500, palette.accent);
         let mut x = back.right();
         if let Some(row) = row {
@@ -995,12 +955,6 @@ impl App {
         if let Some(line) = line {
             bar_label(&mut list, [x, top + 27.], &line, 10., 500, ctx.muted());
         }
-        bar_icon(
-            &mut list,
-            [attach.x + 10., top + 8.],
-            PAPERCLIP,
-            palette.accent,
-        );
         let view_top = top + BAR;
         let bottom = if self.keyboard > 0. {
             screen.h - self.keyboard
@@ -1024,6 +978,14 @@ impl App {
             r.y+=view.y;
             mic=r;
             self.meter.paint(&mut over,r,self.recording,self.voice_busy);
+        }
+        // The paperclip sits in the composer, left of the microphone and its size.
+        let mut attach=Rect::new(0.,0.,0.,0.);
+        if let Some(mut r)=seat.shot.clip {
+            r.x+=view.x;
+            r.y+=view.y;
+            attach=r;
+            bbt_ui::modules::composer::voice::paint_clip(&mut over,r);
         }
         Some(SeatScreen {
             list,

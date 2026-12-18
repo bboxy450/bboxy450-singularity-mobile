@@ -16,7 +16,7 @@ use crate::{
 };
 use bboxy450_harness::frontends::gui::rich::ImagePreparation;
 use bbt_doc::{Block, BlockKind, Inline, Markdown};
-use bbt_render::chrome::retained_picture;
+use bbt_render::chrome::{icons::Image, retained_picture};
 use bbt_ui_model::{
     draw::{Color, DrawList, ImageAsset, Prim, RetainedImage},
     layout::Rect,
@@ -31,11 +31,90 @@ use std::{
 
 pub(super) const SIZE: [f32; 2] = [960., 600.];
 
-pub(crate) fn preparation(swarm: String) -> Arc<ImagePreparation> {
+pub(crate) fn preparation(swarm: String, pair: Pair) -> Arc<ImagePreparation> {
+    // One fetch per image path for this seat; a refusal is remembered too.
+    let fetched: Mutex<HashMap<String, Option<Arc<Image>>>> = Mutex::default();
     ImagePreparation::new(move |md: &mut Markdown| {
         blocks(&mut md.blocks, &swarm);
-        Vec::new()
+        let mut rasters = Vec::new();
+        local_blocks(&mut md.blocks, &mut |target| {
+            let mut cache = fetched.lock().unwrap();
+            let image = cache
+                .entry(target.to_owned())
+                .or_insert_with(|| fetch(&pair, target))
+                .clone()?;
+            rasters.push(image.clone());
+            Some(ImageAsset {
+                key: image.name.clone(),
+                width: image.width,
+                height: image.height,
+                retained: None,
+                revision: None,
+            })
+        });
+        rasters
     })
+}
+
+/// A seat names an image on the Mac by path; the Mac sends the bytes and the
+/// phone decodes them, so the chat shows what the desktop shows.
+fn fetch(pair: &Pair, target: &str) -> Option<Arc<Image>> {
+    let bytes = crate::relay::image(pair, target).ok()?;
+    let decoded = bbt_render::image::decode_image(&bytes, 16_000_000).ok()?;
+    use sha2::Digest;
+    Some(Arc::new(Image {
+        name: format!("chat/{:x}", sha2::Sha256::digest(&bytes)),
+        width: decoded.width,
+        height: decoded.height,
+        rgba: decoded.rgba,
+    }))
+}
+
+/// A path-shaped image target on the Mac.
+fn on_mac(target: &str) -> bool {
+    target.starts_with("file:///")
+        || target.starts_with("file://localhost/")
+        || target.starts_with('/')
+        || target.starts_with("~/")
+}
+
+fn local_blocks(blocks: &mut [Block], load: &mut impl FnMut(&str) -> Option<ImageAsset>) {
+    for block in blocks {
+        match &mut block.kind {
+            BlockKind::Paragraph(items) | BlockKind::Heading { content: items, .. } => {
+                local_inline(items, load)
+            }
+            BlockKind::Quote(items)
+            | BlockKind::Callout { blocks: items, .. }
+            | BlockKind::Footnote { blocks: items, .. } => local_blocks(items, load),
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    local_blocks(item, load);
+                }
+            }
+            BlockKind::Table { header, rows, .. } => {
+                for cell in header.iter_mut().chain(rows.iter_mut().flatten()) {
+                    local_inline(cell, load);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn local_inline(items: &mut [Inline], load: &mut impl FnMut(&str) -> Option<ImageAsset>) {
+    for item in items {
+        match item {
+            Inline::Image { target, asset, .. } if asset.is_none() && on_mac(target) => {
+                *asset = load(target);
+            }
+            Inline::Strong(items)
+            | Inline::Emphasis(items)
+            | Inline::Strike(items)
+            | Inline::Link { content: items, .. } => local_inline(items, load),
+            _ => {}
+        }
+    }
 }
 
 fn blocks(blocks: &mut [Block], swarm: &str) {
