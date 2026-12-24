@@ -347,7 +347,7 @@ def paired_artifact_smoke(udid, fixture):
 
 
 @contextmanager
-def paste_door(udid):
+def question_door(udid, *, paste):
     token = os.urandom(32).hex()
     replies = []
     question = {
@@ -355,6 +355,10 @@ def paste_door(udid):
         "generation": 1, "item": "draft", "kind": "question", "asked_at": 1,
         "message": "Clipboard smoke test", "schema": {"type": "string"},
     }
+
+    if not paste:
+        question["message"] = "Which test suite should I run?"
+        question["schema"]["enum"] = ["Smoke", "Full suite"]
 
     class Door(socketserver.StreamRequestHandler):
         def handle(self):
@@ -472,7 +476,7 @@ def ios_paste(udid, replies):
 
 def ios(wasm=False, paste=False, history=False):
     name = os.environ.get("BBOXY_SMOKE_SIMULATOR") or (
-        NAME + ("-wasm" if wasm else "-paste" if paste else "-history" if history else ""))
+        NAME + ("-wasm" if wasm else "-paste" if paste else "-history" if history else f"-inbox-{os.getpid()}"))
     runtimes = json.loads(output(*IOS, "list", "-j", "runtimes"))["runtimes"]
     candidates = [
         r for r in runtimes
@@ -502,7 +506,7 @@ def ios(wasm=False, paste=False, history=False):
         run(*IOS, "boot", udid)
     try:
         run(*IOS, "bootstatus", udid, timeout=240)
-        if paste or history:
+        if not wasm:
             run(*IOS, "ui", udid, "appearance", "dark")
         run(*IOS, "install", udid, ROOT / "apps/ios/bboxy450-singularity-mobile.app", timeout=150)
         env = os.environ.copy()
@@ -513,7 +517,7 @@ def ios(wasm=False, paste=False, history=False):
             document.write_bytes((ROOT / "crates/bboxy450-term-mobile/tests/sky.wasm").read_bytes())
             env["SIMCTL_CHILD_BBOXY_OPEN_WASM_FIXTURE"] = document.name
         log = OUT / f"ios{name.removeprefix(NAME)}.log"
-        fixture = paste_door(udid) if paste else nullcontext()
+        fixture = nullcontext() if wasm else question_door(udid, paste=paste)
         if history:
             import finished_chat
             env["SIMCTL_CHILD_BBOXY_OPEN_SEAT"] = finished_chat.NAME
@@ -548,7 +552,7 @@ def ios(wasm=False, paste=False, history=False):
     finally:
         if not already_booted:
             run(*IOS, "shutdown", udid)
-        if (paste or history or os.environ.get("BBOXY_SMOKE_SIMULATOR")) and not matches:
+        if (not wasm or os.environ.get("BBOXY_SMOKE_SIMULATOR")) and not matches:
             run(*IOS, "delete", udid)
 
 

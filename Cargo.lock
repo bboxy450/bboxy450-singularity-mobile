@@ -183,18 +183,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "bboxy450-canvas"
-version = "0.2.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
- "ulid",
-]
-
-[[package]]
 name = "bboxy450-doc"
 version = "0.2.0"
 dependencies = [
@@ -246,6 +234,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ulid",
+ "wasmtime",
  "zeroize",
 ]
 
@@ -326,7 +315,6 @@ version = "0.2.0"
 name = "bboxy450-ui"
 version = "0.2.0"
 dependencies = [
- "bboxy450-canvas",
  "bboxy450-ui-core",
  "serde",
  "serde_json",
