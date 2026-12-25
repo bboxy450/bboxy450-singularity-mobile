@@ -2223,6 +2223,9 @@ impl Inbox {
         let head = match &self.notice {
             Some((text, true)) => Some((text.as_str(), danger)),
             Some((text, false)) => Some((text.as_str(), accent)),
+            None if self.mirror.state.starts_with("stale ·") => {
+                Some((self.mirror.state.as_str(), danger))
+            }
             None if self.machine.is_empty() || !self.online() => {
                 Some((self.status.as_str(), ctx.muted()))
             }

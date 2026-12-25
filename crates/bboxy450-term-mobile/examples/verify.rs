@@ -77,6 +77,108 @@ macro_rules! inbox_lifecycle {
 inbox_lifecycle!(InboxLifecycle, false);
 inbox_lifecycle!(BrokenSurfaceRetention, surface);
 
+// One paired desktop, routes A and B and one answer originating on A.
+// The tap belongs to a particular page, even when selection goes A -> B -> A.
+macro_rules! mirror_connection {
+    ($name:ident, $replay:expr) => {
+        bbt_yarn::protocol! {
+            pub mod $name {
+                state {
+                    connected: bool = false;
+                    origin: bool = true;
+                    live: bool = false;
+                    tap: bool = false;
+                    sent: bool = false;
+                    queried: bool = false;
+                    confirmed: bool = false;
+                    duplicate: bool = false;
+                }
+                events { Authenticate; DropLink; Switch; Page; Tap; Dispatch; Status; Unknown; Receipt; }
+                on Authenticate {
+                    case admitted when true => {
+                        set connected = true;
+                        set live = false;
+                        set tap = false;
+                        set queried = false;
+                        set duplicate = duplicate || ($replay && sent && !confirmed);
+                        preserve origin, sent, confirmed;
+                    }
+                }
+                on DropLink {
+                    case offline when true => {
+                        set connected = false;
+                        set live = false;
+                        set tap = false;
+                        set queried = false;
+                        preserve origin, sent, confirmed, duplicate;
+                    }
+                }
+                on Switch {
+                    case select when true => {
+                        set origin = !origin;
+                        set live = false;
+                        set tap = false;
+                        preserve connected, sent, queried, confirmed, duplicate;
+                    }
+                }
+                on Page {
+                    case refresh when true => {
+                        set live = connected;
+                        preserve connected, origin, tap, sent, queried, confirmed, duplicate;
+                    }
+                }
+                on Tap {
+                    case capture when true => {
+                        set tap = live && origin && !sent;
+                        preserve connected, origin, live, sent, queried, confirmed, duplicate;
+                    }
+                }
+                on Dispatch {
+                    case consume when true => {
+                        set sent = sent || tap;
+                        set duplicate = duplicate || (tap && (sent || !live || !origin));
+                        set tap = false;
+                        preserve connected, origin, live, queried, confirmed;
+                    }
+                }
+                on Status {
+                    #[fair(weak)]
+                    case lookup when connected && sent && !confirmed && !queried => {
+                        set queried = true;
+                        preserve connected, origin, live, tap, sent, confirmed, duplicate;
+                    }
+                    case idle when !connected || !sent || confirmed || queried => {
+                        preserve connected, origin, live, tap, sent, queried, confirmed, duplicate;
+                        ignore NoLookupDue;
+                    }
+                }
+                on Unknown {
+                    case retry_later when true => {
+                        set queried = false;
+                        preserve connected, origin, live, tap, sent, confirmed, duplicate;
+                    }
+                }
+                on Receipt {
+                    case matched when true => {
+                        set confirmed = confirmed || (connected && sent && queried);
+                        preserve connected, origin, live, tap, sent, queried, duplicate;
+                    }
+                }
+                #[invariant(id = "MIRROR-BOUND")]
+                fn no_redirect_or_replay() { !duplicate && (!live || connected) && (!confirmed || sent) }
+                #[predicate]
+                fn lookup_due() { connected && sent && !confirmed && !queried }
+                #[predicate]
+                fn lookup_done() { !connected || queried || confirmed }
+                #[property(id = "MIRROR-STATUS", leads_to(lookup_due, lookup_done))];
+            }
+        }
+    }
+}
+
+mirror_connection!(MirrorConnection, false);
+mirror_connection!(BrokenMirrorReplay, true);
+
 macro_rules! scroll_lifecycle {
     ($name:ident, $momentum_after_touch:expr) => {
         bbt_yarn::protocol! {
@@ -657,6 +759,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         root,
         &mut manifest,
     )?;
+    export(MirrorConnection::model(), "pass", root, &mut manifest)?;
+    export(BrokenMirrorReplay::model(), "safety", root, &mut manifest)?;
     export(ScrollLifecycle::model(), "pass", root, &mut manifest)?;
     export(BrokenScrollTouchCancellation::model(), "safety", root, &mut manifest)?;
     export(DocumentFrames::model(), "pass", root, &mut manifest)?;

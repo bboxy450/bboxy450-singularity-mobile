@@ -20,6 +20,13 @@ pub(crate) struct Route {
     pub swarm: String,
 }
 
+// Only the original read-only status query survives a dropped answer receipt.
+pub(super) struct Pending {
+    query: Value,
+    due: Option<Instant>,
+    delay: Duration,
+}
+
 #[derive(Default)]
 pub(super) struct Mirror {
     pub desktop: String,
@@ -37,8 +44,7 @@ pub(super) struct Mirror {
     pub state: String,
     cursor: Option<String>,
     requests: HashMap<String, (Instant, Value)>,
-    // Never keep the reply payload for replay.
-    pub(super) outstanding: HashMap<String, Value>,
+    pub(super) outstanding: HashMap<String, Pending>,
     next_refresh: Option<Instant>,
     staging: Vec<Value>,
     bytes: usize,
@@ -95,7 +101,14 @@ impl Mirror {
         let op = fields["op_id"].as_str().unwrap().to_owned();
         let mut status = self.target("status");
         status["op_id"] = json!(op);
-        self.outstanding.insert(op, status);
+        self.outstanding.insert(
+            op,
+            Pending {
+                query: status,
+                due: None,
+                delay: Duration::from_secs(2),
+            },
+        );
         r.as_object_mut()
             .unwrap()
             .append(fields.as_object_mut().unwrap());
@@ -110,8 +123,8 @@ impl Inbox {
         m.desktop = desktop;
         m.session = session;
         m.next_refresh = None;
-        for request in m.outstanding.values().cloned().collect::<Vec<_>>() {
-            m.send(request, &mut self.outbox);
+        for pending in m.outstanding.values_mut() {
+            pending.due = Some(Instant::now());
         }
         self.refresh();
     }
@@ -152,6 +165,16 @@ impl Inbox {
             self.mirror.next_refresh = None;
         }
         let m = &mut self.mirror;
+        let mut lookups = Vec::new();
+        for pending in m.outstanding.values_mut() {
+            if pending.due.is_some_and(|due| due <= Instant::now()) {
+                pending.due = None;
+                lookups.push(pending.query.clone());
+            }
+        }
+        for query in lookups {
+            m.send(query, &mut self.outbox);
+        }
         if m.next_refresh.is_none_or(|at| Instant::now() >= at)
             && !m.requests.values().any(|(_, r)| {
                 matches!(
@@ -192,6 +215,20 @@ impl Inbox {
                     && v["swarm"] == r["swarm"]
                     && v["node"].as_str().is_some_and(|n| !n.is_empty())
                     && (r["node"].is_null() || v["node"] == r["node"])));
+        let reason = || {
+            let detail = v["error"].as_str().unwrap_or("invalid or stale reply");
+            let detail: String = detail
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(72)
+                .collect();
+            let retry = if method == "answer" || method == "status" {
+                "checking status"
+            } else {
+                "retrying"
+            };
+            format!("{method} · {detail} · {retry}")
+        };
         if matches!(method, "answer" | "status") {
             let op = r["op_id"].as_str().unwrap();
             let status = if valid && v["op_id"] == op {
@@ -201,26 +238,29 @@ impl Inbox {
             } else {
                 None
             };
-            if status.is_some() {
-                m.outstanding.remove(op);
-            } else if method == "answer"
-                && let Some(query) = m.outstanding.get(op).cloned()
-            {
-                m.send(query, &mut self.outbox);
-            }
             if let Some(key) = self.pending.get(op) {
                 self.answers
                     .insert(key.clone(), json!(status.unwrap_or("unknown")));
             }
-            if status.is_some() {
+            if matches!(status, None | Some("unknown" | "pending" | "in_progress")) {
+                if let Some(pending) = m.outstanding.get_mut(op) {
+                    let delay = if method == "answer" {
+                        Duration::ZERO
+                    } else {
+                        pending.delay
+                    };
+                    pending.due = Some(Instant::now() + delay);
+                    if method == "status" {
+                        pending.delay = (delay * 2).min(Duration::from_secs(30));
+                    }
+                }
+            } else {
+                m.outstanding.remove(op);
                 self.pending.remove(op);
             }
+            let detail = status.map(str::to_owned).unwrap_or_else(reason);
             self.notice = Some((
-                format!(
-                    "{} · {}",
-                    r["machine"].as_str().unwrap(),
-                    status.unwrap_or("answer unknown")
-                ),
+                format!("{} · {}", r["machine"].as_str().unwrap(), detail),
                 status != Some("applied"),
             ));
             if valid
@@ -235,7 +275,7 @@ impl Inbox {
         if !valid || self.page(method, &r, &v).is_err() {
             let m = &mut self.mirror;
             m.clear();
-            m.state = "stale · retrying".into();
+            m.state = format!("stale · {}", reason());
             m.session = op_id();
             self.hide_follow();
         }
@@ -245,6 +285,9 @@ impl Inbox {
         let m = &mut self.mirror;
         if method == "routes" {
             m.routes = serde_json::from_value(v["routes"].clone()).map_err(|_| ())?;
+            if m.selected.is_none() {
+                m.state.clear();
+            }
             if let Some(route) = &m.selected {
                 if !m.routes.contains(route) {
                     return Err(());
@@ -539,6 +582,47 @@ mod tests {
         ui.mirrored(json!({"id":status["id"],"op_id":answer["op_id"],"machine":"a","swarm":"w","node":"other","desktop":"pin","stale":false,"result":{"status":"applied"}}));
         assert!(ui.answers.values().all(|v| v == "unknown"));
         assert!(ui.mirror.questions.is_empty());
+    }
+
+    #[test]
+    fn heartbeat_retries_only_status_and_caps_errors_and_delay() {
+        let mut ui = opened();
+        ui.act(action(&ui));
+        let answer = take(&mut ui, "answer");
+        let op = answer["op_id"].as_str().unwrap();
+        ui.mirrored(
+            json!({"id":answer["id"], "error":format!("scope denied\n{}", "x".repeat(200))}),
+        );
+        assert!(ui.mirror.state.contains("scope denied"));
+        assert!(!ui.mirror.state.contains('\n'));
+        assert!(ui.mirror.state.chars().count() < 110);
+        ui.refresh();
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            let query = take(&mut ui, "status");
+            assert_eq!(query["op_id"], op);
+            assert_eq!(query["node"], "alpha");
+            assert!(query.get("reply").is_none());
+            let before = Instant::now();
+            deliver(&mut ui, &query, json!({"result":{"status":"unknown"}}));
+            let due = ui.mirror.outstanding[op].due.unwrap();
+            assert!(
+                (before + Duration::from_secs(seconds)
+                    ..=Instant::now() + Duration::from_secs(seconds))
+                    .contains(&due)
+            );
+            ui.refresh();
+            assert!(ui.outbox.is_empty());
+            ui.mirror.outstanding.get_mut(op).unwrap().due = Some(Instant::now());
+            ui.refresh();
+        }
+        let final_query = take(&mut ui, "status");
+        deliver(
+            &mut ui,
+            &final_query,
+            json!({"result":{"status":"applied"}}),
+        );
+        ui.refresh();
+        assert!(ui.mirror.outstanding.is_empty() && ui.outbox.is_empty());
     }
 
     #[test]
