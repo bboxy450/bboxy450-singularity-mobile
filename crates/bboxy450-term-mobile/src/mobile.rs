@@ -611,7 +611,7 @@ struct Parked {
 impl Parked {
     fn start(pair: Pair) -> Self {
         Self {
-            inbox: Inbox::paired(&pair.name),
+            inbox: Inbox::paired(&pair.label()),
             link: Link::start(pair.clone(), wake),
             pair,
         }
@@ -1243,7 +1243,10 @@ impl App {
             self.stop_scrolling();
             crate::document::open(pair, swarm, id, title);
         }
-        if let Some(id) = self.inbox.open.take() {
+        if let Some(id) = self.inbox.open.take()
+            && !self.inbox.view_only
+        {
+            self.inbox.hide_follow();
             self.open_seat(id);
         }
         let want_ime = self.cartridge.is_none() && match &mut self.seat {
@@ -1307,6 +1310,7 @@ impl App {
         if self.cartridge.as_ref().is_some_and(|cart|cart.watch.is_some()) {self.cartridge=None;}
         self.close_seat();
         let dark = self.inbox.dark;
+        self.inbox.hide_follow();
         let before = std::mem::replace(&mut self.inbox, mac.inbox);
         self.inbox.dark = dark;
         if let (Some(pair), Some(link)) =
@@ -1320,13 +1324,27 @@ impl App {
 
     /// Pair with a Mac: a new one opens beside the others, a known one is dialed
     /// again with its new token.
-    fn pair_with(&mut self, pair: Pair) {
-        if self.pair.as_ref().is_some_and(|open| open.host == pair.host) {
+    fn pair_with(&mut self, mut pair: Pair) {
+        let known = self.pair.iter().chain(self.parked.iter().map(|m| &m.pair));
+        for old in known {
+            if old.host == pair.host && old.desktop.is_some() && pair.desktop.is_none() {
+                report("BBOXY_PAIR_ERROR pinned Mac needs a pinned pairing link");
+                return;
+            }
+            if old.desktop.is_some() && old.desktop == pair.desktop {
+                pair.slot = old.slot.clone();
+            }
+        }
+        let same = |old: &Pair| {
+            old.host == pair.host || (pair.desktop.is_some() && old.desktop == pair.desktop)
+        };
+        if self.pair.as_ref().is_some_and(same) {
             self.pair = None;
             self.link = None;
         }
-        self.parked.retain(|mac| mac.pair.host != pair.host);
+        self.parked.retain(|mac| !same(&mac.pair));
         self.chosen = false;
+        report(&format!("BBOXY_PAIRED {}", pair.host));
         self.open_mac(Parked::start(pair));
         self.save_pairs();
     }
@@ -1347,6 +1365,7 @@ impl App {
                 } else {
                     let next = self.parked.remove(0);
                     self.open_mac(next);
+                    self.inbox.preview();
                 }
             }
         }
@@ -1358,7 +1377,12 @@ impl App {
         if self.scroll_end {
             self.inbox.scroll = f32::MAX;
         }
-        if let Some(id) = self.auto_open.as_deref().and_then(|name| self.inbox.rich_named(name)) {
+        if !self.inbox.view_only
+            && let Some(id) = self
+                .auto_open
+                .as_deref()
+                .and_then(|name| self.inbox.rich_named(name))
+        {
             report(&format!("BBOXY_OPEN_SEAT {id}"));
             self.auto_open = None;
             self.inbox.open = Some(id);
@@ -1373,6 +1397,7 @@ impl App {
         }
         if let Some(url) = PAIR_URL.lock().unwrap().take() {
             if let Some(address)=crate::relay::ArtifactLink::parse(&url) {
+                self.inbox.hide_follow();
                 let mut cart=OpenCartridge::new(address.id.clone());
                 self.stop_scrolling();
                 match self.pair.clone() {
@@ -1386,7 +1411,6 @@ impl App {
                 if let Some(window)=&self.window {window.request_redraw();}
             } else {match Pair::from_url(&url) {
                 Some(pair) => {
-                    report(&format!("BBOXY_PAIRED {}", pair.host));
                     self.pair_with(pair);
                 }
                 None => report("BBOXY_PAIR_ERROR not a bboxy pairing link"),
@@ -1398,6 +1422,7 @@ impl App {
         {
             let mac = self.parked.remove(index);
             self.open_mac(mac);
+            self.inbox.view_only = false;
             self.chosen = true;
             self.save_pairs();
             changed = true;
@@ -1407,19 +1432,10 @@ impl App {
             changed = true;
         }
         if let Some(link) = &self.link {
-            while let Ok(message) = link.rx.try_recv() {
-                self.inbox.receive(message);
-                changed = true;
-            }
-            for message in self.inbox.outbox.drain(..) {
-                link.send(message);
-            }
+            changed |= self.inbox.pump(link);
         }
         for mac in &mut self.parked {
-            while let Ok(message) = mac.link.rx.try_recv() {
-                mac.inbox.receive(message);
-                changed = true;
-            }
+            changed |= mac.inbox.pump(&mac.link);
         }
         if changed
             && let Some(index) = crate::inbox::reachable_instead(
@@ -1430,6 +1446,7 @@ impl App {
         {
             let mac = self.parked.remove(index);
             self.open_mac(mac);
+            self.inbox.preview();
         }
         if changed {
             self.inbox.peers = self.parked.iter().map(|mac| mac.inbox.peer()).collect();
@@ -1538,7 +1555,12 @@ impl App {
                     frame.hit(point)
                 };
                 if let Some(action) = action {
+                    let before = self.inbox.view_only;
                     self.inbox.act(action);
+                    if before && !self.inbox.view_only {
+                        self.chosen = true;
+                        self.save_pairs();
+                    }
                     self.pump();
                 }
             }
@@ -1602,6 +1624,7 @@ impl ApplicationHandler for App {
             self.inline = inline::Cartridges::default();
         }
         self.display = None;
+        self.inbox.hide_follow();
         self.stop_scrolling();
         report("BBOXY_INBOX_SUSPENDED");
     }
@@ -1612,7 +1635,10 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => self.stop_scrolling(),
+            WindowEvent::Focused(false) => {
+                self.inbox.hide_follow();
+                self.stop_scrolling();
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 window.request_redraw()
             }

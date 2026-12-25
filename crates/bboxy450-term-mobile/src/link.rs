@@ -13,18 +13,22 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Duration;
 
 /// A Mac this phone may dial, from its `bboxy://pair?...` link.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Pair {
     pub(crate) host: String,
     pub(crate) token: String,
     pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) desktop: Option<String>,
+    #[serde(default)]
+    pub(crate) slot: String,
 }
 
 // The host tests exercise parsing only; the app stores the pair on the phone.
@@ -37,10 +41,18 @@ impl Pair {
             host: String::new(),
             token: String::new(),
             name: "Mac".into(),
+            ..Self::default()
         };
         for part in query.split('&') {
             let (key, value) = part.split_once('=')?;
             match key {
+                "desktop" => {
+                    crate::relay::hex::<32>(value)?;
+                    if pair.desktop.replace(value.into()).is_some() {
+                        return None;
+                    }
+                    pair.slot = op_id();
+                }
                 "host" => pair.host = value.into(),
                 "token" => pair.token = value.into(),
                 "name" => pair.name = value.replace("%20", " "),
@@ -49,6 +61,17 @@ impl Pair {
         }
         let token_ok = pair.token.len() == 64 && pair.token.bytes().all(|b| b.is_ascii_hexdigit());
         (token_ok && pair.host.contains(':')).then_some(pair)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match &self.desktop {
+            Some(pin) => format!(
+                "{} · {}",
+                self.name,
+                pin.chars().take(8).collect::<String>()
+            ),
+            None => self.name.clone(),
+        }
     }
 
     /// Where the paired Macs are kept; `pair.json` held the one Mac of earlier builds.
@@ -80,6 +103,7 @@ impl Pair {
 }
 
 pub(crate) enum Outgoing {
+    Mirror(Value),
     Answer {
         seat: String,
         generation: u64,
@@ -105,6 +129,10 @@ pub(crate) enum Outgoing {
 }
 
 pub(crate) enum Incoming {
+    Ready(Sender<Outgoing>),
+    Attached(String, String),
+    Tick,
+    Mirror(Value),
     Status(String),
     Questions(Vec<Value>),
     Seats(Vec<Value>),
@@ -132,28 +160,23 @@ pub(crate) enum Incoming {
 }
 
 pub(crate) struct Link {
-    tx: Sender<Outgoing>,
     pub(crate) rx: Receiver<Incoming>,
 }
 
 impl Link {
     /// Start dialing `pair`; `wake` is called after every incoming message.
     pub(crate) fn start(pair: Pair, wake: impl Fn() + Send + 'static) -> Self {
-        let (tx, outgoing) = channel();
         let (incoming, rx) = channel();
         std::thread::Builder::new()
             .name("bboxy-link".into())
-            .spawn(move || run(pair, outgoing, incoming, wake))
+            .spawn(move || run(pair, incoming, wake))
             .expect("link thread");
-        Self { tx, rx }
+        Self { rx }
     }
 
-    pub(crate) fn send(&self, message: Outgoing) {
-        let _ = self.tx.send(message);
-    }
 }
 
-fn run(pair: Pair, outgoing: Receiver<Outgoing>, incoming: Sender<Incoming>, wake: impl Fn()) {
+fn run(pair: Pair, incoming: Sender<Incoming>, wake: impl Fn()) {
     let say = |message: Incoming| {
         let alive = incoming.send(message).is_ok();
         wake();
@@ -163,7 +186,7 @@ fn run(pair: Pair, outgoing: Receiver<Outgoing>, incoming: Sender<Incoming>, wak
         if !say(Incoming::Status(format!("Connecting to {}…", pair.name))) {
             return;
         }
-        match session(&pair, &outgoing, &say) {
+        match session(&pair, &say) {
             Ok(()) => return, // the app dropped the link
             Err(error) => {
                 if !say(Incoming::Status(format!(
@@ -178,34 +201,35 @@ fn run(pair: Pair, outgoing: Receiver<Outgoing>, incoming: Sender<Incoming>, wak
     }
 }
 
-fn session(
-    pair: &Pair,
-    outgoing: &Receiver<Outgoing>,
-    say: &dyn Fn(Incoming) -> bool,
-) -> Result<(), String> {
-    let addr = pair
-        .host
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("no address")?;
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    stream.set_nodelay(true).ok();
-    let device = if cfg!(target_os = "ios") {
-        "iPhone"
-    } else {
-        "Android"
-    };
+fn session(pair: &Pair, say: &dyn Fn(Incoming) -> bool) -> Result<(), String> {
+    let (mut reader, mut stream) = crate::relay::connect(pair, true)?;
+    // Drop the entire write queue on disconnect. Only a fresh hello supplies a sender.
+    let (tx, outgoing) = channel();
+    if !say(Incoming::Ready(tx)) {
+        return Ok(());
+    }
+    if !say(Incoming::Status(format!("Connected to {}", pair.name))) {
+        return Ok(());
+    }
+
+    if let Some(pin) = &pair.desktop {
+        say(Incoming::Attached(op_id(), pin.clone()));
+    }
+    use std::time::Instant;
+    let mut tick = Instant::now();
+    let mut received = tick;
+    let mut waiting = std::collections::HashMap::new();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
     let mut write = |stream: &mut TcpStream, value: Value| -> Result<(), String> {
         let mut line = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
         line.push(b'\n');
+        if value.get("mirror").is_some() && line.len() > 65536 {
+            return Err("mirror request too large".into());
+        }
         stream.write_all(&line).map_err(|e| e.to_string())
     };
-    write(
-        &mut stream,
-        json!({"hello":{"token":pair.token,"device":device}}),
-    )?;
     write(&mut stream, json!({"questions":{}}))?;
     write(&mut stream, json!({"seats":{}}))?;
     write(&mut stream, json!({"usage":{}}))?;
@@ -213,21 +237,46 @@ fn session(
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+
     let mut line = Vec::new();
     loop {
+        if received.elapsed() >= Duration::from_secs(30)
+            || waiting
+                .values()
+                .any(|at: &Instant| at.elapsed() >= Duration::from_secs(30))
+        {
+            return Err("heartbeat missed".into());
+        }
+        if tick.elapsed() >= Duration::from_secs(if pair.desktop.is_some() { 1 } else { 10 }) {
+            tick = Instant::now();
+            if pair.desktop.is_some() {
+                if !say(Incoming::Tick) {
+                    return Ok(());
+                }
+            } else {
+                write(&mut stream, json!({"questions":{}}))?;
+            }
+        }
         loop {
             match outgoing.try_recv() {
+                Ok(Outgoing::Mirror(request)) => {
+                    if pair.desktop.is_some() {
+                        write(&mut stream, json!({"mirror":request}))?;
+                    }
+                }
                 Ok(Outgoing::Answer {
                     seat,
                     generation,
                     item,
                     op_id,
                     reply,
-                }) => write(
-                    &mut stream,
-                    json!({"answer":{"seat":seat,"generation":generation,"item":item,"op_id":op_id,"reply":reply}}),
-                )?,
+                }) => {
+                    waiting.insert(op_id.clone(), Instant::now());
+                    write(
+                        &mut stream,
+                        json!({"answer":{"seat":seat,"generation":generation,"item":item,"op_id":op_id,"reply":reply}}),
+                    )?;
+                }
                 Ok(Outgoing::Steer { seat, text }) => {
                     write(&mut stream, json!({"steer":{"seat":seat,"text":text}}))?
                 }
@@ -243,10 +292,21 @@ fn session(
             }
         }
         // A timeout keeps the bytes read so far in `line`; the next call continues it.
-        match reader.read_until(b'\n', &mut line) {
+        match reader
+            .by_ref()
+            .take((1 << 20) + 1 - line.len() as u64)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) => return Err("closed".into()),
             Ok(_) if line.ends_with(b"\n") => {
                 let value: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
+                if value.get("mirror").is_some() && line.len() > 65536 {
+                    return Err("mirror frame too large".into());
+                }
+                if let Some(op) = value["answer"]["op_id"].as_str() {
+                    waiting.remove(op);
+                }
+                received = Instant::now();
                 line.clear();
                 if !dispatch(value, pair, &mut stream, &mut write, say)? {
                     return Ok(());
@@ -280,8 +340,10 @@ fn dispatch(
             return Err(error);
         }
         true
-    } else if value.get("hello").is_some() {
-        say(Incoming::Status(format!("Connected to {}", pair.name)))
+    } else if let Some(reply) = value.get("mirror")
+        && pair.desktop.is_some()
+    {
+        say(Incoming::Mirror(reply.clone()))
     } else if let Some(items) = value.get("questions").and_then(Value::as_array) {
         say(Incoming::Questions(items.clone()))
     } else if let Some(rows) = value.get("seats").and_then(Value::as_array) {
@@ -310,12 +372,12 @@ fn dispatch(
         })
     } else if let Some(answer) = value.get("answer") {
         let error = answer.get("error").and_then(text).or_else(|| {
-            let result = answer.get("result")?;
+            let result = &answer["result"];
             match result.get("status").and_then(Value::as_str) {
                 Some("applied") => None,
                 Some("already_answered") => Some("already answered".into()),
                 Some(other) => Some(other.replace('_', " ")),
-                None => None,
+                None => Some("unknown".into()),
             }
         });
         say(Incoming::Answered {
@@ -353,6 +415,7 @@ pub(crate) fn op_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
 
     #[test]
     fn parses_pairing_links_and_refuses_bad_ones() {
@@ -366,12 +429,115 @@ mod tests {
             Pair {
                 host: "100.1.2.3:47450".into(),
                 token: token.clone(),
-                name: "mini".into()
+                name: "mini".into(),
+                ..Pair::default()
             }
         );
         assert!(Pair::from_url(&format!("bboxy://pair?host=100.1.2.3&token={token}")).is_none());
         assert!(Pair::from_url("bboxy://pair?host=100.1.2.3:1&token=short").is_none());
         assert!(Pair::from_url(&format!("https://pair?host=a:1&token={token}")).is_none());
+    }
+
+    #[test]
+    fn mirror_proves_the_pin_before_receiving_any_token() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::net::TcpListener;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let pin: String = key
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "bboxy://pair?host={}&token={}&desktop=",
+            listener.local_addr().unwrap(),
+            "ab".repeat(32)
+        );
+        assert!(Pair::from_url(&format!("{url}bad")).is_none());
+        let pair = Pair::from_url(&format!("{url}{pin}")).unwrap();
+        let saved: Pair = serde_json::from_value(json!(pair)).unwrap();
+        assert_eq!(pair, saved);
+        let slot = pair.slot.clone();
+        let door = std::thread::spawn(move || {
+            let mut previous = String::new();
+            for valid in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let line = lines.next().unwrap().unwrap();
+                assert!(!line.contains("token"));
+                let challenge: Value = serde_json::from_str(&line).unwrap();
+                let nonce = challenge["challenge"]["nonce"].as_str().unwrap();
+                assert_eq!(nonce.len(), 64);
+                assert_ne!(nonce, previous);
+                previous = nonce.into();
+                let signed = if valid { nonce } else { "old" };
+                let signature: String = key
+                    .sign(format!("bboxy-phone-mirror/1:{signed}").as_bytes())
+                    .to_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"proof":{"desktop":pin,"mirror":1,"signature":signature}})
+                )
+                .unwrap();
+                if !valid {
+                    assert!(lines.next().is_none());
+                    continue;
+                }
+                let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                assert_eq!(hello["hello"]["slot"], slot);
+                assert_eq!(hello["hello"]["mirror"], 1);
+                writeln!(stream, "{}", json!({"hello":{"mirror":1,"desktop":pin}})).unwrap();
+                for local in ["questions", "seats", "usage", "catalog"] {
+                    let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                    assert!(msg.get(local).is_some());
+                }
+                let routes: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                assert_eq!(routes["mirror"]["method"], "routes");
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"mirror":{"id":routes["mirror"]["id"],"desktop":pin,"routes":[]}})
+                )
+                .unwrap();
+            }
+        });
+        assert!(crate::relay::connect(&pair, true).is_err());
+        let link = Link::start(saved, || {});
+        let mut ui = crate::inbox::Inbox::paired("desktop");
+        let mut old = None;
+        loop {
+            let msg = link.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            match &msg {
+                Incoming::Ready(tx) => old = Some(tx.clone()),
+                Incoming::Mirror(v) => {
+                    assert_eq!(v["routes"], json!([]));
+                    break;
+                }
+                Incoming::Status(s) if s.contains("unreachable") => panic!("{s}"),
+                _ => {}
+            }
+            ui.receive(msg);
+            if !ui.outbox.is_empty() {
+                ui.pump(&link);
+            }
+        }
+        let closed = link.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(closed,Incoming::Status(ref s) if s.contains("unreachable")));
+        assert!(
+            old.unwrap()
+                .send(Outgoing::Mirror(json!({"method":"status"})))
+                .is_err()
+        );
+        door.join().unwrap();
     }
 
     #[test]
@@ -407,12 +573,12 @@ mod tests {
             };
             let hello = next();
             assert_eq!(hello["hello"]["token"], "cd".repeat(32));
+            writeln!(out, "{}", json!({"hello":{"host":"mini"}})).unwrap();
             assert!(next().get("questions").is_some());
             assert!(next().get("seats").is_some());
             assert!(next().get("usage").is_some());
             assert!(next().get("catalog").is_some());
             for reply in [
-                json!({"hello":{"host":"mini"}}),
                 json!({"questions":[{"item":"q"}]}),
                 json!({"catalog":{"harnesses":[{"kind":"codex"}],"folders":["/tmp"]}}),
                 json!({"seats":[{"id":"s","name":"atlas"}]}),
@@ -439,27 +605,38 @@ mod tests {
                 host,
                 token,
                 name: "mini".into(),
+                ..Pair::default()
             },
             || {},
         );
         let mut seen = Vec::new();
+        let mut writer = None;
         while seen.len() < 6 {
             match link.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Incoming::Ready(tx) => writer = Some(tx),
                 Incoming::Status(s) if s.starts_with("Connected") => seen.push("connected"),
                 Incoming::Questions(q) if q.len() == 1 => seen.push("questions"),
                 Incoming::Seats(s) => {
                     assert_eq!(s[0]["name"], "atlas");
                     seen.push("seats");
-                    link.send(Outgoing::Steer {
-                        seat: "s".into(),
-                        text: "summarise".into(),
-                    });
+                    writer
+                        .as_ref()
+                        .unwrap()
+                        .send(Outgoing::Steer {
+                            seat: "s".into(),
+                            text: "summarise".into(),
+                        })
+                        .unwrap();
                 }
                 Incoming::Steered { error: None } => {
                     seen.push("steered");
-                    link.send(Outgoing::Control(
-                        json!({"close":{"seat":"s","op_id":"OP"}}),
-                    ));
+                    writer
+                        .as_ref()
+                        .unwrap()
+                        .send(Outgoing::Control(
+                            json!({"close":{"seat":"s","op_id":"OP"}}),
+                        ))
+                        .unwrap();
                 }
                 Incoming::Catalog(c) if c["folders"][0] == "/tmp" => seen.push("catalog"),
                 Incoming::Done { op_id, error } if op_id == "OP" => {

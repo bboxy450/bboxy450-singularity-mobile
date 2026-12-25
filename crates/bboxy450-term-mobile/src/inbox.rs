@@ -26,7 +26,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+#[path = "mirror.rs"]
+mod mirror;
 use crate::link::{Incoming, Outgoing, op_id};
+use mirror::{Mirror, Route};
 
 #[derive(Deserialize)]
 struct Questions {
@@ -36,6 +39,8 @@ struct Questions {
 /// A harness question or approval, in the Mac's `InboxQuestion` shape.
 #[derive(Deserialize)]
 struct Question {
+    #[serde(skip)]
+    remote: Option<String>,
     seat: String,
     #[serde(default)]
     seat_name: String,
@@ -50,6 +55,10 @@ struct Question {
 }
 
 impl Question {
+    fn key(&self) -> &str {
+        self.remote.as_deref().unwrap_or(&self.item)
+    }
+
     fn who(&self) -> &str {
         if self.seat_name.is_empty() {
             &self.seat
@@ -335,8 +344,8 @@ enum Card<'a> {
         seats: Vec<&'a Seat>,
         layout: c::Layout,
     },
-    /// The desktop's dashed "new swarm" row.
-    NewSwarm(c::Layout),
+    /// A single action using the desktop’s dashed row.
+    Button(c::Layout, Action),
     /// The desktop's Tasks (`chat` false) or Chat panel for the active swarm.
     Panel { chat: bool, layout: Rc<c::Layout> },
 }
@@ -344,7 +353,7 @@ enum Card<'a> {
 impl Card<'_> {
     fn height(&self) -> f32 {
         match self {
-            Card::Swarm { layout, .. } | Card::NewSwarm(layout) => layout.rect.h,
+            Card::Swarm { layout, .. } | Card::Button(layout, _) => layout.rect.h,
             Card::Machine { layout, .. } | Card::Panel { layout, .. } => layout.rect.h,
             Card::Question(_) => ROW,
         }
@@ -558,6 +567,9 @@ struct PanelLayout {
 }
 
 pub(crate) struct Inbox {
+    writer: Option<std::sync::mpsc::Sender<Outgoing>>,
+    mirror: Mirror,
+    pub(crate) view_only: bool,
     questions: Questions,
     seats: Vec<Seat>,
     /// The Mac's live swarms; absent from a Mac that does not send them, and then
@@ -618,6 +630,9 @@ pub(crate) struct Inbox {
 
 #[derive(Clone)]
 pub(crate) enum Action {
+    Select(Option<Route>),
+    Confirm,
+    Bound(String, String, Box<Action>),
     Answer(usize, Value),
     Edit(usize),
     Submit(usize),
@@ -646,6 +661,7 @@ pub(crate) enum Action {
 /// One step of a control sheet: what is being decided, and for what.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Step {
+    Follow(String, u64, String),
     /// A paired Mac; `peer` is `None` for the open one.
     Machine {
         peer: Option<usize>,
@@ -845,6 +861,9 @@ impl Inbox {
     /// Sample questions for the layout and answer tests; the app never shows them.
     pub(crate) fn fixture() -> Self {
         Self {
+            writer: None,
+            mirror: Mirror::default(),
+            view_only: false,
             questions: serde_json::from_str(FIXTURE).expect("valid Questions fixture"),
             seats: Vec::new(),
             swarms: None,
@@ -1099,22 +1118,71 @@ impl Inbox {
                 layout,
             })
         });
+        let button = move |title: &str, action: Action| {
+            let mut row = c::Box::new(
+                ui::Style::new(ui::Preset::NewSwarm),
+                vec![
+                    c::Element::Spacer.into(),
+                    ui::modules::question_form::text(title).into(),
+                    c::Element::Spacer.into(),
+                ],
+            );
+            row.direction = Axis::Row;
+            row.align = c::Alignment::Center;
+            c::Element::Box(row)
+                .layout(bounds, ctx, &self.metrics)
+                .ok()
+                .map(|layout| Card::Button(layout, action))
+        };
         let creator = can_create
-            .then(|| {
-                let mut row = c::Box::new(
-                    ui::Style::new(ui::Preset::NewSwarm),
-                    vec![
-                        c::Element::Spacer.into(),
-                        ui::modules::question_form::text("+  new swarm").into(),
-                        c::Element::Spacer.into(),
-                    ],
-                );
-                row.direction = Axis::Row;
-                row.align = c::Alignment::Center;
-                c::Element::Box(row).layout(bounds, ctx, &self.metrics).ok()
-            })
-            .flatten()
-            .map(Card::NewSwarm);
+            .then(|| button("+  new swarm", Action::Menu(Step::Folder)))
+            .flatten();
+        let m = &self.mirror;
+        let confirm = self
+            .view_only
+            .then(|| button(&format!("Select {}", self.machine), Action::Confirm))
+            .flatten();
+        let routes = m.routes.iter().filter_map(move |route| {
+            let active = m.selected.as_ref() == Some(route);
+            if active {
+                return None;
+            }
+            let short = route
+                .swarm
+                .get(route.swarm.len().saturating_sub(6)..)
+                .unwrap_or(&route.swarm);
+            button(
+                &format!("{} · {short} · mirror", route.machine),
+                Action::Select(Some(route.clone())),
+            )
+        });
+        let host = m.selected.as_ref().and_then(|route| {
+            let age = m
+                .updated
+                .map(|at| format!(" · {}s", at.elapsed().as_secs()))
+                .unwrap_or_default();
+            button(
+                &format!(
+                    "{} · {}{age} · {} · {}",
+                    route.machine,
+                    m.state,
+                    m.node.chars().take(8).collect::<String>(),
+                    m.swarm_name
+                ),
+                Action::Select(None),
+            )
+        });
+        let remote = m
+            .seats
+            .iter()
+            .filter(move |_| m.live)
+            .filter_map(move |seat| {
+                let label = format!("{} · {}", m.selected.as_ref()?.machine, seat.name);
+                button(
+                    &format!("Follow {label}"),
+                    Action::Menu(Step::Follow(seat.id.clone(), seat.generation, label)),
+                )
+            });
         let machine = self
             .open_machine_layout()
             .map(|layout| Card::Machine { peer: None, layout });
@@ -1131,7 +1199,12 @@ impl Inbox {
             .filter_map(move |chat| Some(Card::Panel { chat, layout: self.panel(chat)? }));
         machine
             .into_iter()
+            .chain(confirm)
             .chain(self.questions.items.iter().map(Card::Question))
+            .chain(host)
+            .chain(m.questions.iter().map(Card::Question))
+            .chain(remote)
+            .chain(routes)
             .chain(cards)
             .chain(creator)
             .chain(panels)
@@ -1417,6 +1490,15 @@ impl Inbox {
                 .to_owned()
         };
         match step {
+            Step::Follow(_, _, label) => (
+                format!("{label} · read only"),
+                self.mirror
+                    .lines
+                    .iter()
+                    .rev()
+                    .map(|line| row(line, "", false, Pick::Step(step.clone())))
+                    .collect(),
+            ),
             Step::Machine { peer, name } => (
                 name.clone(),
                 vec![row(
@@ -1649,20 +1731,68 @@ impl Inbox {
 
     fn key(&self, index: usize) -> Option<String> {
         Some(match self.card(index)? {
-            Card::Question(q) => q.item.clone(),
-            Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) | Card::Panel { .. } => {
+            Card::Question(q) => q.key().to_owned(),
+            Card::Swarm { .. } | Card::Machine { .. } | Card::Button(..) | Card::Panel { .. } => {
                 return None;
             }
         })
     }
 
+    pub(crate) fn pump(&mut self, link: &crate::link::Link) -> bool {
+        let mut changed = false;
+        while let Ok(message) = link.rx.try_recv() {
+            self.receive(message);
+            changed = true;
+        }
+        for request in self.outbox.drain(..) {
+            if let Some(writer) = &self.writer {
+                let _ = writer.send(request);
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn preview(&mut self) {
+        self.view_only = true;
+        self.focus = None;
+        self.compose = None;
+        self.sheet = None;
+        self.open = None;
+        self.open_task = None;
+        self.scroll = 0.;
+    }
+
+    pub(crate) fn hide_follow(&mut self) {
+        if matches!(self.sheet, Some(Step::Follow(..))) {
+            self.mirror.stop();
+            self.sheet = None;
+        }
+    }
+
     /// Apply one message from the Mac.
     pub(crate) fn receive(&mut self, message: Incoming) {
+        let focused = self.focus.and_then(|i| self.key(i));
         match message {
+            Incoming::Ready(tx) => self.writer = Some(tx),
+            Incoming::Attached(session, desktop) => self.attach(session, desktop),
+            Incoming::Tick => self.refresh(),
+            Incoming::Mirror(v) => self.mirrored(v),
             Incoming::Status(status) => {
                 // A new connection forgets what the Mac was watching; ask again.
                 if status.starts_with("Connected") {
                     self.watch();
+                } else {
+                    self.writer = None;
+                    self.focus = None;
+                    self.sheet = None;
+                    self.compose = None;
+                    self.outbox.clear();
+                    self.mirror.disconnect();
+                    for key in self.pending.values() {
+                        self.answers.insert(key.clone(), json!("unknown"));
+                    }
+                    self.pending
+                        .retain(|op, _| self.mirror.outstanding.contains_key(op));
                 }
                 self.status = status;
             }
@@ -1684,9 +1814,12 @@ impl Inbox {
                     .questions
                     .items
                     .iter()
-                    .map(|q| q.item.clone())
+                    .chain(self.mirror.questions.iter())
+                    .map(|q| q.key().to_owned())
                     .collect();
-                self.answers.retain(|item, _| open.contains(item));
+                self.answers.retain(|item, _| {
+                    open.contains(item) || self.pending.values().any(|key| key == item)
+                });
             }
             Incoming::Seats(rows) => {
                 self.leave_demo();
@@ -1721,13 +1854,19 @@ impl Inbox {
                 });
             }
             Incoming::Answered { op_id, error } => {
-                if let (Some(item), Some(error)) = (self.pending.remove(&op_id), error) {
-                    self.answers
-                        .insert(item, Value::String(format!("not applied: {error}")));
+                if !self.mirror.outstanding.contains_key(&op_id)
+                    && let Some(item) = self.pending.remove(&op_id)
+                {
+                    let outcome = match error {
+                        None => "answered".to_string(),
+                        Some(reason) if reason == "unknown" => reason,
+                        Some(reason) => format!("not applied: {reason}"),
+                    };
+                    self.answers.insert(item, Value::String(outcome));
                 }
             }
         }
-        if self.focus.is_some_and(|index| self.card(index).is_none()) {
+        if self.focus.and_then(|i| self.key(i)) != focused {
             self.focus = None;
         }
     }
@@ -1798,8 +1937,57 @@ impl Inbox {
         self.ops.insert(op_id, label);
     }
 
+    // A refreshed page can put another question at the exact same screen index.
+    fn bound(&self, question: &Question, action: Action) -> Action {
+        if self.mirror.desktop.is_empty() {
+            action
+        } else {
+            Action::Bound(self.mirror.session.clone(), question.key().into(), Box::new(action))
+        }
+    }
+
     pub(crate) fn act(&mut self, action: Action) {
+        if self.unreachable()
+            && !matches!(
+                action,
+                Action::Machine(_)
+                    | Action::Dismiss
+                    | Action::Menu(Step::Machine { .. })
+                    | Action::Pick(_)
+            )
+        {
+            return;
+        }
+        if self.view_only
+            && !matches!(
+                action,
+                Action::Confirm
+                    | Action::Machine(_)
+                    | Action::Select(_)
+                    | Action::Dismiss
+                    | Action::Menu(Step::Follow(..))
+            )
+        {
+            return;
+        }
         let index = match &action {
+            Action::Confirm => {
+                self.view_only = false;
+                return;
+            }
+            Action::Select(route) => {
+                self.select(route.clone());
+                return;
+            }
+            Action::Bound(session, key, inner) => {
+                if let Action::Answer(i, _) | Action::Submit(i) | Action::Edit(i) = **inner
+                    && session == &self.mirror.session
+                    && self.key(i).as_ref() == Some(key)
+                {
+                    self.act(*inner.clone());
+                }
+                return;
+            }
             Action::Answer(index, _) | Action::Edit(index) | Action::Submit(index) => *index,
             Action::Seat(id) => {
                 self.compose = None;
@@ -1875,13 +2063,29 @@ impl Inbox {
                 return;
             }
             Action::Menu(step) => {
+                if let Step::Follow(id, generation, _) = step {
+                    if !self.mirror.live
+                        || !self
+                            .mirror
+                            .seats
+                            .iter()
+                            .any(|s| s.id == *id && s.generation == *generation)
+                    {
+                        return;
+                    }
+                    self.mirror.stop();
+                }
                 self.sheet_scroll = 0.;
                 self.sheet = Some(step.clone());
+                if matches!(step, Step::Follow(..)) {
+                    self.refresh();
+                }
                 self.focus = None;
                 self.compose = None;
                 return;
             }
             Action::Dismiss => {
+                self.mirror.stop();
                 self.sheet = None;
                 return;
             }
@@ -1913,16 +2117,19 @@ impl Inbox {
         let question = match self.card(index) {
             Some(Card::Question(question)) => question,
             Some(
-                Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) | Card::Panel { .. },
+                Card::Swarm { .. } | Card::Machine { .. } | Card::Button(..) | Card::Panel { .. },
             )
             | None => return,
         };
-        if self.answers.contains_key(&question.item) {
+        if self.answers.contains_key(&key) || self.pending.values().any(|k| k == &key) {
             return;
         }
         let answer = match action {
             Action::Answer(_, value) => value,
-            Action::Edit(_)
+            Action::Bound(..)
+            | Action::Confirm
+            | Action::Select(_)
+            | Action::Edit(_)
             | Action::Seat(_)
             | Action::Send
             | Action::CancelDraft
@@ -1948,18 +2155,33 @@ impl Inbox {
             question.generation,
             question.item.clone(),
         );
+        let remote = question.remote.is_some();
+        if !self.demo && (!self.online() || (remote && !self.mirror.live)) {
+            return;
+        }
         if !self.demo {
             let op_id = op_id();
-            self.pending.insert(op_id.clone(), item.clone());
-            self.outbox.push(Outgoing::Answer {
-                seat,
-                generation,
-                item: item.clone(),
-                op_id,
-                reply: answer.clone(),
-            });
+            self.pending.insert(op_id.clone(), key.clone());
+            if remote {
+                self.mirror.answer(
+                    json!({"seat":seat, "generation":generation, "item":item,
+                           "op_id":op_id, "reply":answer}),
+                    &mut self.outbox,
+                );
+            } else {
+                self.outbox.push(Outgoing::Answer {
+                    seat,
+                    generation,
+                    item,
+                    op_id,
+                    reply: answer.clone(),
+                });
+            }
         }
-        self.answers.insert(item, answer);
+        self.answers.insert(
+            key.clone(),
+            if self.demo { answer } else { json!("pending") },
+        );
         self.drafts.remove(&key);
         self.focus = None;
     }
@@ -2032,7 +2254,7 @@ impl Inbox {
             Some(Compose::Swarm(id)) => Some(("swarm",self.swarm_name(id),Action::Send)),
             None => self.focus.and_then(|i| {
                 let Card::Question(q)=self.card(i)? else { return None };
-                Some(("answer",if matches!(q.form(),Form::Number) {"Enter a number"} else {"Enter an answer"},Action::Submit(i)))
+                Some(("answer",if matches!(q.form(),Form::Number) {"Enter a number"} else {"Enter an answer"},self.bound(q,Action::Submit(i))))
             }),
         };
         if let Some((kind,label,send))=target {
@@ -2123,9 +2345,9 @@ impl Inbox {
                 ));
                 continue;
             }
-            if let Card::NewSwarm(layout) = &card {
+            if let Card::Button(layout, action) = &card {
                 paint_at(layout, ui_ctx, [x, top], &mut draw);
-                controls.push((Rect::new(x, top, width, height), Action::Menu(Step::Folder)));
+                controls.push((Rect::new(x, top, width, height), action.clone()));
                 continue;
             }
             if let Card::Swarm {
@@ -2216,7 +2438,10 @@ impl Inbox {
             let inner = Rect::new(x + 14., top + 10., (width - 28.).max(0.), height - 20.);
             let question = match card {
                 Card::Question(question) => question,
-                Card::Swarm { .. } | Card::Machine { .. } | Card::NewSwarm(_) | Card::Panel { .. } => {
+                Card::Swarm { .. }
+                | Card::Machine { .. }
+                | Card::Button(..)
+                | Card::Panel { .. } => {
                     continue;
                 }
             };
@@ -2244,9 +2469,9 @@ impl Inbox {
             );
 
             let bar = Rect::new(inner.x, top + 94., inner.w, CONTROL);
-            if let Some(answer) = self.answers.get(&question.item) {
+            if let Some(answer) = self.answers.get(question.key()) {
                 let note = match answer {
-                    Value::String(s) if s.starts_with("not applied") => s.as_str(),
+                    Value::String(s) if !self.demo => s.as_str(),
                     _ => "answered",
                 };
                 self.label(&mut draw, bar, note, 14., 650, status);
@@ -2276,7 +2501,7 @@ impl Inbox {
                     } else {
                         "Enter an answer"
                     };
-                    let draft = self.drafts.get(&question.item).filter(|s| !s.is_empty());
+                    let draft = self.drafts.get(question.key()).filter(|s| !s.is_empty());
                     let title = draft.map_or_else(|| placeholder.into(), String::clone);
                     buttons.push((title, Action::Edit(index)));
                     buttons.push(("Send".into(), Action::Submit(index)));
@@ -2331,7 +2556,7 @@ impl Inbox {
                     600,
                     accent,
                 );
-                controls.push((bounds, action));
+                controls.push((bounds, self.bound(question, action)));
             }
         }
         draw.unclip();

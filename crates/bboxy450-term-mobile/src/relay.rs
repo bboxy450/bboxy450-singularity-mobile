@@ -26,8 +26,51 @@ use std::time::Duration;
 
 const INTAKE: &str = "bboxy-intake:";
 
+pub(crate) fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn admission(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    reader
+        .by_ref()
+        .take(65536)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    reader
+        .get_ref()
+        .set_read_timeout(None)
+        .map_err(|e| e.to_string())?;
+    if !line.ends_with('\n') {
+        return Err("incomplete admission".into());
+    }
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
 /// Dial the door and pass admission. The reader has consumed only the hello reply.
 pub(crate) fn dial(pair: &Pair) -> Result<(BufReader<TcpStream>, TcpStream), String> {
+    connect(pair, false)
+}
+
+pub(crate) fn connect(
+    pair: &Pair,
+    main: bool,
+) -> Result<(BufReader<TcpStream>, TcpStream), String> {
     let addr = pair
         .host
         .to_socket_addrs()
@@ -42,15 +85,49 @@ pub(crate) fn dial(pair: &Pair) -> Result<(BufReader<TcpStream>, TcpStream), Str
     } else {
         "Android"
     };
-    request(
-        &mut stream,
-        &json!({"hello":{"token":pair.token,"device":device}}),
-    )?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let hello = reply(&mut reader)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut hello = json!({"token":pair.token,"device":device});
+    if let Some(pin) = &pair.desktop {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|e| e.to_string())?;
+        let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        request(
+            &mut stream,
+            &json!({"challenge":{"nonce":nonce,"mirror":1}}),
+        )?;
+        let proof = &admission(&mut reader)?["proof"];
+        let denied = "desktop proof refused";
+        if proof["desktop"].as_str() != Some(pin) || proof["mirror"] != 1 {
+            return Err(denied.into());
+        }
+        let key = VerifyingKey::from_bytes(&hex(pin).ok_or(denied)?).map_err(|_| denied)?;
+        let sig =
+            Signature::from_bytes(&hex(proof["signature"].as_str().ok_or(denied)?).ok_or(denied)?);
+        key.verify_strict(format!("bboxy-phone-mirror/1:{nonce}").as_bytes(), &sig)
+            .map_err(|_| denied)?;
+        if main {
+            hello["mirror"] = json!(1);
+            hello["slot"] = json!(pair.slot);
+        }
+    }
+    request(&mut stream, &json!({"hello":hello}))?;
+    let hello = admission(&mut reader)?;
+    if main
+        && let Some(pin) = &pair.desktop
+        && (hello["hello"]["desktop"].as_str() != Some(pin) || hello["hello"]["mirror"] != 1)
+    {
+        return Err("mirror negotiation refused".into());
+    }
     if hello.get("hello").is_none() {
         return Err(hello["error"].as_str().unwrap_or("refused").to_owned());
     }
+    stream.set_write_timeout(None).map_err(|e| e.to_string())?;
     Ok((reader, stream))
 }
 
@@ -484,6 +561,7 @@ mod tests {
             host: listener.local_addr().unwrap().to_string(),
             token: "ab".repeat(32),
             name: "mini".into(),
+            ..Pair::default()
         };
         let handle = std::thread::spawn(move || {
             // The upload dials while the harness pipe is open: serve both at once.
@@ -575,6 +653,7 @@ mod tests {
             host: "127.0.0.1:1".into(),
             token: "ab".repeat(32),
             name: "mini".into(),
+            ..Pair::default()
         };
         let line = b"{ \"op\" : {\"text\":\"hi\"} }\n".to_vec();
         assert_eq!(outbound(&pair, line.clone()), line);
@@ -620,6 +699,7 @@ mod tests {
             host,
             token: "ab".repeat(32),
             name: "mini".into(),
+            ..Pair::default()
         };
         assert_eq!(transcribe(&pair, b"RIFFwave").unwrap(), "land it");
         assert_eq!(door.join().unwrap(), b"RIFFwave");
