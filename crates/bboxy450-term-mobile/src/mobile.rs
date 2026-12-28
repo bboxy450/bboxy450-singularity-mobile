@@ -1609,6 +1609,9 @@ impl ApplicationHandler for App {
             }
         }
         let window = self.window.as_ref().unwrap().clone();
+        for link in self.link.iter().chain(self.parked.iter().map(|mac| &mac.link)) {
+            link.foreground();
+        }
         self.pump();
         if self.display.is_none() {
             self.open_display(event_loop, window);
@@ -1624,6 +1627,9 @@ impl ApplicationHandler for App {
             self.inline = inline::Cartridges::default();
         }
         self.display = None;
+        for link in self.link.iter().chain(self.parked.iter().map(|mac| &mac.link)) {
+            link.background();
+        }
         self.inbox.hide_follow();
         self.stop_scrolling();
         report("BBOXY_INBOX_SUSPENDED");

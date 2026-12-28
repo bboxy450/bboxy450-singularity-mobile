@@ -8,8 +8,11 @@
 //!
 //! Wire: newline-delimited JSON, documented beside the Mac side in bboxy450-term
 //! `crates/bbt-mux/src/phone_door.rs`. One thread owns the socket. It pages
-//! questions and seats, forwards answers and steering messages, and reconnects
-//! every three seconds while the Mac is unreachable.
+//! questions and seats, forwards answers and steering messages, and redials
+//! while the Mac is unreachable: after a jittered delay that doubles to a cap,
+//! never while the app is in the background, and at once when it is opened.
+//! Opening the app also checks a live connection, because a socket that died
+//! during suspension reports nothing.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +20,76 @@ use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const RETRY_BASE: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// A connection that lasted this long starts the delays over; a shorter one does not.
+const STEADY: Duration = Duration::from_secs(30);
+/// How long a connection may stay silent after the app is opened.
+const RESUME_PROBE: Duration = Duration::from_secs(4);
+const RESUME_SILENT: &str = "no answer after resume";
+
+/// The wait before redial number `failures`: between half and all of a ceiling
+/// that doubles from two seconds to a minute. `random` is in `0.0..=1.0`; the
+/// spread keeps several phones and several Macs from dialing in step.
+fn retry_delay(failures: u32, random: f64) -> Duration {
+    let ceiling = RETRY_MAX.min(RETRY_BASE * 2u32.saturating_pow(failures.clamp(1, 16)));
+    ceiling.mul_f64(0.5 + 0.5 * random.clamp(0., 1.))
+}
+
+fn random() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    bits as f64 / u64::MAX as f64
+}
+
+/// Whether the app is open, shared between the event loop and a link thread.
+#[derive(Default)]
+struct Gate {
+    /// (in the background, times the app was opened)
+    state: Mutex<(bool, u64)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn set(&self, background: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = background;
+        if !background {
+            state.1 += 1;
+        }
+        self.changed.notify_all();
+    }
+    fn opens(&self) -> u64 {
+        self.state.lock().unwrap().1
+    }
+    /// Wait out a redial delay. It does not end while the app is in the
+    /// background: the system cuts a closed app's sockets, so dialing there only
+    /// costs battery. True when the app was opened meanwhile: dial now.
+    fn pause(&self, delay: Duration) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let seen = state.1;
+        let end = Instant::now() + delay;
+        loop {
+            if state.1 != seen {
+                return true;
+            }
+            if state.0 {
+                state = self.changed.wait(state).unwrap();
+                continue;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+}
 
 /// A Mac this phone may dial, from its `bboxy://pair?...` link.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -96,7 +168,8 @@ impl Pair {
     }
 
     pub(crate) fn save_all(pairs: &[Self]) -> std::io::Result<()> {
-        let path = Self::path("pairs.json").ok_or_else(|| std::io::Error::other("no app storage"))?;
+        let path =
+            Self::path("pairs.json").ok_or_else(|| std::io::Error::other("no app storage"))?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, serde_json::to_vec(pairs)?)
     }
@@ -161,48 +234,84 @@ pub(crate) enum Incoming {
 
 pub(crate) struct Link {
     pub(crate) rx: Receiver<Incoming>,
+    gate: Arc<Gate>,
 }
 
 impl Link {
     /// Start dialing `pair`; `wake` is called after every incoming message.
     pub(crate) fn start(pair: Pair, wake: impl Fn() + Send + 'static) -> Self {
         let (incoming, rx) = channel();
+        let gate = Arc::new(Gate::default());
+        let shared = gate.clone();
         std::thread::Builder::new()
             .name("bboxy-link".into())
-            .spawn(move || run(pair, incoming, wake))
+            .spawn(move || run(pair, incoming, wake, &shared))
             .expect("link thread");
-        Self { rx }
+        Self { rx, gate }
     }
 
+    /// The app was opened: redial at once, and check a connection that is up.
+    pub(crate) fn foreground(&self) {
+        self.gate.set(false);
+    }
+
+    /// The app left the screen: a live connection stays, redialing stops.
+    pub(crate) fn background(&self) {
+        self.gate.set(true);
+    }
 }
 
-fn run(pair: Pair, incoming: Sender<Incoming>, wake: impl Fn()) {
+impl Drop for Link {
+    fn drop(&mut self) {
+        // A link parked in the background would otherwise never see it was dropped.
+        self.gate.set(false);
+    }
+}
+
+fn run(pair: Pair, incoming: Sender<Incoming>, wake: impl Fn(), gate: &Gate) {
     let say = |message: Incoming| {
         let alive = incoming.send(message).is_ok();
         wake();
         alive
     };
+    let mut failures = 0;
     loop {
         if !say(Incoming::Status(format!("Connecting to {}…", pair.name))) {
             return;
         }
-        match session(&pair, &say) {
+        let mut up = None;
+        let error = match session(&pair, &say, gate, &mut up) {
             Ok(()) => return, // the app dropped the link
-            Err(error) => {
-                if !say(Incoming::Status(format!(
-                    "{} unreachable · {error}",
-                    pair.name
-                ))) {
-                    return;
-                }
-            }
+            Err(error) => error,
+        };
+        if !say(Incoming::Status(format!(
+            "{} unreachable · {error}",
+            pair.name
+        ))) {
+            return;
         }
-        std::thread::sleep(Duration::from_secs(3));
+        if error == RESUME_SILENT {
+            failures = 0;
+            continue;
+        }
+        let lasted = up.is_some_and(|at: Instant| at.elapsed() >= STEADY);
+        failures = if lasted { 1 } else { failures + 1 };
+        if gate.pause(retry_delay(failures, random())) {
+            failures = 0;
+        }
     }
 }
 
-fn session(pair: &Pair, say: &dyn Fn(Incoming) -> bool) -> Result<(), String> {
+fn session(
+    pair: &Pair,
+    say: &dyn Fn(Incoming) -> bool,
+    gate: &Gate,
+    up: &mut Option<Instant>,
+) -> Result<(), String> {
+    let mut opens = gate.opens();
+    let mut probe = None;
     let (mut reader, mut stream) = crate::relay::connect(pair, true)?;
+    *up = Some(Instant::now());
     // Drop the entire write queue on disconnect. Only a fresh hello supplies a sender.
     let (tx, outgoing) = channel();
     if !say(Incoming::Ready(tx)) {
@@ -215,7 +324,6 @@ fn session(pair: &Pair, say: &dyn Fn(Incoming) -> bool) -> Result<(), String> {
     if let Some(pin) = &pair.desktop {
         say(Incoming::Attached(op_id(), pin.clone()));
     }
-    use std::time::Instant;
     let mut tick = Instant::now();
     let mut received = tick;
     let mut waiting = std::collections::HashMap::new();
@@ -246,6 +354,17 @@ fn session(pair: &Pair, say: &dyn Fn(Incoming) -> bool) -> Result<(), String> {
                 .any(|at: &Instant| at.elapsed() >= Duration::from_secs(30))
         {
             return Err("heartbeat missed".into());
+        }
+        // Opened again: ask once and expect any line back soon. Thirty seconds of
+        // a dead socket is too long to show a stale list as live.
+        let now = gate.opens();
+        if now != opens {
+            opens = now;
+            write(&mut stream, json!({"questions":{}}))?;
+            probe = Some(Instant::now());
+        }
+        if probe.is_some_and(|at: Instant| at.elapsed() >= RESUME_PROBE) {
+            return Err(RESUME_SILENT.into());
         }
         if tick.elapsed() >= Duration::from_secs(if pair.desktop.is_some() { 1 } else { 10 }) {
             tick = Instant::now();
@@ -307,6 +426,7 @@ fn session(pair: &Pair, say: &dyn Fn(Incoming) -> bool) -> Result<(), String> {
                     waiting.remove(op);
                 }
                 received = Instant::now();
+                probe = None;
                 line.clear();
                 if !dispatch(value, pair, &mut stream, &mut write, say)? {
                     return Ok(());
@@ -658,5 +778,128 @@ mod tests {
                 "done"
             ]
         );
+    }
+
+    #[test]
+    fn redial_delay_doubles_to_a_minute_and_is_spread() {
+        let secs = |failures, random| retry_delay(failures, random).as_secs_f64();
+        assert_eq!([secs(1, 0.), secs(1, 1.)], [1., 2.]);
+        assert_eq!([secs(2, 0.), secs(2, 1.)], [2., 4.]);
+        assert_eq!([secs(6, 0.), secs(6, 1.)], [30., 60.]);
+        assert_eq!(
+            secs(40, 1.),
+            60.,
+            "the ceiling holds however long the Mac is away"
+        );
+        assert_eq!(secs(0, 1.), 2., "a first redial still waits");
+        for _ in 0..64 {
+            assert!((0. ..=1.).contains(&random()));
+        }
+    }
+
+    #[test]
+    fn no_redial_in_the_background_and_opening_dials_at_once() {
+        let gate = Arc::new(Gate::default());
+        let began = Instant::now();
+        assert!(
+            !gate.pause(Duration::from_millis(30)),
+            "an open app waits the delay out"
+        );
+        assert!(began.elapsed() >= Duration::from_millis(30));
+
+        gate.set(true);
+        let (done, waited) = channel();
+        let parked = gate.clone();
+        std::thread::spawn(move || done.send(parked.pause(Duration::from_millis(10))).unwrap());
+        assert!(
+            waited.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the delay must not end while the app is in the background"
+        );
+        gate.set(false);
+        assert!(
+            waited.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "opened: dial now"
+        );
+
+        // A long delay ends the moment the app is opened again.
+        let waiting = gate.clone();
+        let (done, waited) = channel();
+        std::thread::spawn(move || done.send(waiting.pause(Duration::from_secs(600))).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        gate.set(false);
+        assert!(waited.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    /// A socket that died while the app was suspended says nothing. Opening the app
+    /// asks once, and a silent door is replaced in seconds, not at the 30 s heartbeat.
+    #[test]
+    fn a_door_silent_after_the_app_opens_is_redialed_at_once() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (asked, probes) = channel();
+        let door = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for round in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream.try_clone().unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                writeln!(out, "{}", json!({"hello":{"host":"mini"}})).unwrap();
+                for _ in 0..4 {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                }
+                writeln!(out, "{}", json!({"questions":[]})).unwrap();
+                if round == 0 {
+                    // Read the probe, then answer nothing and keep the socket open.
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    asked.send(line.clone()).unwrap();
+                }
+                held.push(stream);
+            }
+        });
+        let link = Link::start(
+            Pair {
+                host,
+                token: "cd".repeat(32),
+                name: "mini".into(),
+                ..Pair::default()
+            },
+            || {},
+        );
+        // Dropping a session's writer would end the link, so each one is kept.
+        let mut writers = Vec::new();
+        let mut status = |want: &str| loop {
+            match link.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Incoming::Status(s) if s.contains(want) => break,
+                Incoming::Questions(_) if want == "questions" => break,
+                Incoming::Ready(tx) => writers.push(tx),
+                _ => {}
+            }
+        };
+        status("Connected");
+        // Any line proves the socket alive, so the first page is read before the app
+        // leaves and comes back.
+        status("questions");
+        link.background();
+        let opened = Instant::now();
+        link.foreground();
+        assert!(
+            probes
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .contains("questions")
+        );
+        status(RESUME_SILENT);
+        status("Connected");
+        assert!(
+            opened.elapsed() < Duration::from_secs(12),
+            "replaced after the probe, not the heartbeat: {:?}",
+            opened.elapsed()
+        );
+        door.join().unwrap();
     }
 }
